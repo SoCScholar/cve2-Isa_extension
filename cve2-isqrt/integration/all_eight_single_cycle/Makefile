@@ -1,8 +1,8 @@
 # Build and run CVE2 simulations with Verilator.
-#   make test                 build everything, run sw_combined and hw_combined
-#   make run TEST=hw_combined    run one program (sw/<TEST>.c)
-#   make full                 exhaustive sweep (exhaustive checks), no trace
-#   make unit                 stand-alone test of the combined unit
+#   make test                 build everything, run all software, instruction-level and network tests
+#   make run TEST=hw_dot4     run one program (sw/<TEST>.c)
+#   make full                 exhaustive register/encoding sweeps of all four hw_* tests (-DFULL_SWEEP), no trace
+#   make unit                 stand-alone unit tests (scripts/run_unit_tb.sh)
 # Each run writes build/<TEST>_00000000.log (instruction trace) and build/<TEST>.vcd (first 20000 cycles).
 # On macOS add RISCV=riscv64-elf-
 RISCV   ?= riscv64-unknown-elf-
@@ -50,13 +50,18 @@ test: $(SIM)
 	@for t in $(TESTS); do $(MAKE) --no-print-directory run TEST=$$t || exit 1; done
 	@echo "ALL TESTS PASSED"
 
-# exhaustive sweep: no tracer and no waves (the trace would be hundreds of MB)
+# exhaustive sweeps: no tracer and no waves (the trace would be hundreds of MB)
+FULLTESTS := hw_isqrt hw_dot4 hw_satclamp hw_rsqrt
 full: $(SIM)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DFULL_SWEEP $(LDFLAGS) -o $(BUILD)/hw_combined_full.elf $(LIBSRC) sw/hw_combined.c -lgcc
-	$(OBJCOPY) -O binary $(BUILD)/hw_combined_full.elf $(BUILD)/hw_combined_full.bin
-	od -An -v -t x4 -w4 $(BUILD)/hw_combined_full.bin | tr -d ' ' > $(BUILD)/hw_combined_full.hex
-	$(SIM) +hex=$(BUILD)/hw_combined_full.hex +max_cycles=200000000
+	@for t in $(FULLTESTS); do \
+	  echo "== full sweep $$t"; \
+	  $(CC) $(CFLAGS) -DFULL_SWEEP $(LDFLAGS) -o $(BUILD)/$${t}_full.elf $(LIBSRC) sw/$$t.c -lgcc || exit 1; \
+	  $(OBJCOPY) -O binary $(BUILD)/$${t}_full.elf $(BUILD)/$${t}_full.bin; \
+	  od -An -v -t x4 -w4 $(BUILD)/$${t}_full.bin | tr -d ' ' > $(BUILD)/$${t}_full.hex; \
+	  $(SIM) +hex=$(BUILD)/$${t}_full.hex +cve2_tracer_enable=0 +max_cycles=200000000 || exit 1; \
+	done
+	@echo "ALL FULL SWEEPS DONE"
 
 unit:
 	scripts/run_unit_tb.sh
