@@ -1,0 +1,31 @@
+
+4. Printing statistics.
+
+=== fpga_top ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     4232 wires
+    13480 wire bits
+        7 public wires
+       72 public wire bits
+        3 ports
+        6 port bits
+     6139 cells
+        1   BUFG
+       77   CARRY4
+        1   DSP48E1
+     1957   FDCE
+       12   FDPE
+        2   IBUF
+       17   INV
+      354   LUT2
+      592   LUT3
+      791   LUT4
+     1698   LUT5
+      620   LUT6
+        9   MUXF7
+        2   MUXF8
+        4   OBUF
+        2   RAMB36E1
+

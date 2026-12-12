@@ -1,0 +1,27 @@
+
+3. Printing statistics.
+
+=== cve2_isqrt ===
+
+        +----------Local Count, excluding submodules.
+        | 
+      223 wires
+      422 wire bits
+        6 public wires
+       68 public wire bits
+        6 ports
+       68 port bits
+      258 cells
+        1   BUFG
+        6   CARRY4
+       69   FDCE
+        1   FDPE
+       35   IBUF
+        4   INV
+       19   LUT2
+       21   LUT3
+        2   LUT4
+       23   LUT5
+       44   LUT6
+       33   OBUF
+

@@ -1,0 +1,9 @@
+  32770 illegal encodings trap correctly
+  hazard / forwarding / neighbour tests done
+  isqrt latency (back-to-back): 17 cycles per instruction
+  PERF loop of 256 operands (load, isqrt, accumulate, loop control):
+  PERF   hw 24 cycles/iteration, sw 150 cycles/iteration, speed-up 6.25x
+  PERF   instruction alone: 17 cycles; software call 150 cycles (incl. call/loop) -> 8.82x
+hw_isqrt: PASSED
+[tb] 22171441 cycles
+[tb] PASS (exit code 0)

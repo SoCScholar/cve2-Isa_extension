@@ -1,0 +1,26 @@
+\relax 
+\providecommand\hyper@newdestlabel[2]{}
+\providecommand\HyField@AuxAddToFields[1]{}
+\providecommand\HyField@AuxAddToCoFields[2]{}
+\@writefile{toc}{\contentsline {section}{\numberline {1}Design}{1}{section.1}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {1}{\ignorespaces Simulation waveform (from \texttt  {\small  build/hw\_isqrt.vcd}) of \texttt  {\small  isqrt} with operand \texttt  {\small  0xffff} (result \texttt  {\small  0xff}) in the core. \texttt  {\small  isqrt\_en} is high for 17 cycles, \texttt  {\small  stall\_id} stays high until the retire cycle, \texttt  {\small  valid\_o} and \texttt  {\small  rf\_we} pulse in cycle 16, \texttt  {\small  rf\_wdata} shows the result in the cycle after. The \texttt  {\small  state} bus: 1 = idle, 2 = busy.}}{1}{figure.caption.1}\protected@file@percent }
+\providecommand*\caption@xref[2]{\@setref\relax\@undefined{#1}}
+\newlabel{fig:wave}{{1}{1}{Simulation waveform (from \code {build/hw\_isqrt.vcd}) of \code {isqrt} with operand \code {0xffff} (result \code {0xff}) in the core. \code {isqrt\_en} is high for 17 cycles, \code {stall\_id} stays high until the retire cycle, \code {valid\_o} and \code {rf\_we} pulse in cycle 16, \code {rf\_wdata} shows the result in the cycle after. The \code {state} bus: 1 = idle, 2 = busy}{figure.caption.1}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {2}Verification}{2}{section.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {3}Performance}{2}{section.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {4}FPGA results}{3}{section.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5}Trade-offs and alternatives}{3}{section.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {6}How to reproduce}{4}{section.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {7}Microarchitecture}{4}{section.7}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {2}{\ignorespaces Where the \texttt  {\small  isqrt} unit sits. It is a fourth execution unit next to the ALU, multiplier/divider and LSU, driven by the same decoded controls and operand bus, with its result entering the result mux and a \texttt  {\small  valid} signal returning to the ID controller (the same arrangement as the divider).}}{4}{figure.caption.2}\protected@file@percent }
+\newlabel{fig:cpu}{{2}{4}{Where the \code {isqrt} unit sits. It is a fourth execution unit next to the ALU, multiplier/divider and LSU, driven by the same decoded controls and operand bus, with its result entering the result mux and a \code {valid} signal returning to the ID controller (the same arrangement as the divider)}{figure.caption.2}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {8}Block diagram of the square-root unit}{5}{section.8}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {3}{\ignorespaces Datapath and control of \texttt  {\small  cve2\_isqrt}. Purple = registers, grey = combinational logic, red = the subtractor that dominates the delay.}}{6}{figure.caption.3}\protected@file@percent }
+\newlabel{fig:unit}{{3}{6}{Datapath and control of \code {cve2\_isqrt}. Purple = registers, grey = combinational logic, red = the subtractor that dominates the delay}{figure.caption.3}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {4}{\ignorespaces One versus two steps per clock. In the 2-bit version the result of step A (bit $k$) is the input of step B (bit $k+1$) within the same clock cycle.}}{7}{figure.caption.5}\protected@file@percent }
+\newlabel{fig:bits}{{4}{7}{One versus two steps per clock. In the 2-bit version the result of step A (bit $k$) is the input of step B (bit $k+1$) within the same clock cycle}{figure.caption.5}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {5}{\ignorespaces The 19-bit (20 positions) subtraction \texttt  {\small  rem\_sh - trial} on 5 CARRY4 cells. The LUTs prepare the propagate signals; the carry (dark arrows) runs along the dedicated carry wire from the carry-in (set to 1 for a subtraction) through all five cells; the carry out gives \texttt  {\small  ge}.}}{9}{figure.caption.8}\protected@file@percent }
+\newlabel{fig:carry}{{5}{9}{The 19-bit (20 positions) subtraction \code {rem\_sh - trial} on 5 CARRY4 cells. The LUTs prepare the propagate signals; the carry (dark arrows) runs along the dedicated carry wire from the carry-in (set to 1 for a subtraction) through all five cells; the carry out gives \code {ge}}{figure.caption.8}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {9}Verification in detail}{9}{section.9}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {10}Notes}{10}{section.10}\protected@file@percent }
+\gdef \@abspage@last{10}

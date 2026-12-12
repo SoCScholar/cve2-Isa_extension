@@ -1,0 +1,297 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[a4paper,margin=2.0cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,graphicx,booktabs,enumitem,xcolor,hyperref,float}
+\usepackage[font=small,labelfont=bf]{caption}
+\setlist{nosep,leftmargin=1.4em}
+\setlength{\parskip}{3pt}\setlength{\parindent}{0pt}
+\hypersetup{colorlinks=true,urlcolor=blue,linkcolor=black}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\sloppy\emergencystretch=4em
+\begin{document}
+\begin{center}
+{\Large\bfseries isqrt custom instruction for the CVE2 RISC-V core}\\[2pt]
+{\small Technical task report --- design, verification, FPGA cost}
+\end{center}
+
+\section{Design}
+\textbf{Instruction.} \code{isqrt rd, rs1} (custom-0, opcode \code{0001011}, funct3 = funct7 = rs2 = 0) computes $rd=\lfloor\sqrt{rs1}\rfloor$ for unsigned 32-bit \code{rs1}. All other custom-0 encodings stay illegal.
+
+\textbf{Unit} (\code{cve2/rtl/cve2\_isqrt.sv}). A stand-alone digit-by-digit (restoring) square root producing one result bit per clock. For each of the 16 operand bit pairs (MSB first): \code{rem = (rem<<2)|pair; trial = 4*root+1; if (rem>=trial) \{rem-=trial; root=2*root+1\} else root=2*root}. The invariant $rem\le 2\,root$ keeps the remainder in 17 bits, so the datapath is one 19-bit subtractor plus registers: \code{x} (32, operand shift register), \code{rem} (17), \code{root} (16), a 4-bit counter and a 2-state FSM (70 flip-flops). The first iteration is computed directly from \code{rs1} in the cycle the instruction enters ID/EX (operand muxes select \code{rs1}/0/0 while the unit is idle), so no separate load cycle is needed. The result comes from a register (\code{root\_q}), so no combinational path from the iteration logic reaches the register-file write port.
+
+\textbf{RTL changes} (multi-cycle, like \code{div}; details of the interaction in the Microarchitecture section): \code{cve2\_pkg} (\code{OPCODE\_CUSTOM0}); \code{cve2\_decoder} (legal only if \code{\{instr[31:25],instr[24:20],instr[14:12]\}==0}, new outputs \code{isqrt\_en}/\code{isqrt\_sel}, otherwise \code{illegal\_insn}); \code{cve2\_id\_stage} (\code{FIRST\_CYCLE} $\to$ \code{MULTI\_CYCLE}, \code{stall\_isqrt}, \code{rf\_we = rf\_we\_dec \& ex\_valid}, updated one-hot assertions); \code{cve2\_ex\_block} (unit instance, one more input on \code{result\_ex}/\code{ex\_valid}); \code{cve2\_core} (wiring); \code{cve2\_tracer} (mnemonic, simulation only).
+
+\textbf{When is rd written?} Cycle 0 = instruction enters ID/EX (iteration 1); cycles 1--15 = iterations 2--16; \textbf{cycle 16}: \code{valid\_o}=1, \code{ex\_valid}=1, ID retires the instruction and the register file is written at the end of this cycle with \code{root\_q}. The next instruction enters ID in cycle 17: \textbf{17 cycles per isqrt}, back to back. Figure~\ref{fig:wave} shows this in the core. If \code{en\_i} drops while the unit is busy (instruction abandoned) the unit returns to idle and restarts from \code{rs1} when the instruction is executed again; \code{done\_q} prevents a new operation from starting in the retire cycle. Interrupts and debug requests are only accepted by the controller when ID is not stalled, so they wait for an isqrt in flight (worst case +16 cycles latency, comparable to \code{div}); \code{minstret} counts one instruction.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{waves.png}
+\caption{Simulation waveform (from \code{build/hw\_isqrt.vcd}) of \code{isqrt} with operand \code{0xffff} (result \code{0xff}) in the core. \code{isqrt\_en} is high for 17 cycles, \code{stall\_id} stays high until the retire cycle, \code{valid\_o} and \code{rf\_we} pulse in cycle 16, \code{rf\_wdata} shows the result in the cycle after. The \code{state} bus: 1 = idle, 2 = busy.}\label{fig:wave}
+\end{figure}
+
+\section{Verification}
+\textbf{Harness note.} The software tree \code{sw/}, the Makefile and \code{files.f} were written for this task; \code{tb/} contains the supplied testbench files (\code{tb\_top.sv}, \code{tb\_mem.sv}, \code{tb\_main.cpp}, waveform config) \emph{unmodified}. The core configuration is that of \code{tb\_top.sv} (\code{MHPMCounterNum=0}, \code{RV32MFast}, no CV-X-IF). RTL base: upstream \code{openhwfoundation/cve2} commit \code{48e6c27}; \code{scripts/isqrt\_rtl.patch} lists every RTL change. On the unmodified core \code{sw\_isqrt} passes and \code{hw\_isqrt} stops with ``illegal instruction'' (checked).
+
+\textbf{Tests} (\code{make test} passes on the modified core; run time $\approx$1.9\,M cycles for \code{hw\_isqrt}):
+\begin{enumerate}
+\item Directed values (0, 1, 2, 3, 4, 15, 16, 17, $2^{16}$, $2^{31}-1$, $2^{31}$, 0xfffe0001, 0xffffffff, \dots).
+\item Exact boundaries $k^2-1,\;k^2,\;k^2+k,\;k^2+2k$ (the $k^2+2k=(k+1)^2-1$ value is the last one with root $k$) for 6144 values of $k$; \code{make full} does all 65\,536 $k$.
+\item 4000 random operands of all magnitudes against the C reference \code{isqrt\_ref}.
+\item All 32$\times$32 \code{rd}/\code{rs1} register combinations (including \code{rd=rs1}, \code{rd=x0}, \code{rs1=x0}, \code{sp}, \code{ra}\dots). Instructions are assembled at run time into RAM and executed with \code{fence.i} (\code{sw/lib/jit.S}); the trap handler saves every register, so any register can be clobbered.
+\item Illegal encodings: other funct3 (1--7), every single bit of funct7 and rs2, 200 random combinations, and the isqrt pattern in custom-1/2/3. Each must trap with \code{mcause=2}, correct \code{mepc} and \code{mtval}, and leave \code{rd} untouched (\code{make full}: all 32\,767 encodings).
+\item Hazards: result used by the next instruction (\code{addi}, \code{slli}), operand from \code{lw}, \code{divu}, \code{mul}; result into \code{sw}, \code{divu}, \code{mul}; isqrt chains; back-to-back independent isqrt; branch on result; \code{minstret} delta equals that of a \code{nop}.
+\item Stand-alone unit test (\code{make unit}, \code{unit\_tb/}): all boundaries for 65\,536 $k$, $10^6$ random operands, exact latency, back-to-back, and abandoning the operation after 1..20 cycles then starting a new one: 1\,262\,163 operations, 0 errors.
+\end{enumerate}
+\textbf{Results.} \code{make test}: PASSED (both programs). \code{make full}: PASSED (22.2\,M cycles). Unit test: PASSED.
+
+\textbf{Not covered.} The supplied testbench has no interrupt or debug stimulus, so interrupts/debug during an isqrt are argued from the controller design (above) and not simulated; the abandon path is only exercised in the unit test. There is no formal verification and no randomised memory wait-state run.
+
+\section{Performance}
+The unit has a parameter \code{IterPerCycle} (1 or 2 result bits per clock). Sections up to here and the waveform describe \code{IterPerCycle=1} (17 cycles); the default in the delivered RTL is \code{IterPerCycle=2} (9 cycles), see the end of this section.
+Measured with \code{mcycle} in \code{hw\_isqrt} (256 operands, exact numbers vary slightly with the operand mix):
+\begin{center}\small
+\begin{tabular}{lr}\toprule
+isqrt instruction latency (back-to-back) & \textbf{17 cycles}\\
+loop with \code{lw}, isqrt, accumulate, loop control (hardware) & 24 cycles/iteration\\
+same loop with the software isqrt (\code{sw\_isqrt} algorithm, function call) & 149 cycles/iteration\\
+\textbf{speed-up, whole loop} & \textbf{6.2$\times$}\\
+speed-up, instruction vs.\ software call (17 vs 149 cycles) & 8.8$\times$\\
+\bottomrule\end{tabular}\end{center}
+\textbf{Faster variant, \code{IterPerCycle=2}} (two chained subtract-select stages per cycle, 8 compute cycles + result cycle): latency \textbf{9 cycles}; loop 16 cycles/iteration vs 149, \textbf{9.3$\times$}; instruction vs software call \textbf{16.5$\times$}. Area (Yosys, xc7): unit alone 144 LUT / 68 FF / 11 CARRY4 (vs 109 / 70 / 6); whole design 4148 LUT / 1967 FF (vs 4055 / 1969 with 1 bit and 3817 / 1899 unmodified). The longest logic path of the unit is about twice as long (two 19-bit carry chains in series); timing was \emph{not} measured, so $f_{max}$ must be checked with \code{fpga\_vivado.tcl}. Unit test, \code{make test} and \code{make full} pass for both settings; the demo cycle counts above were measured with the 2-bit and the 1-bit unit.
+
+The software version is the data-independent 16-iteration bitwise loop (144--150 cycles per call). \textbf{Demo workload} (\code{sw/demo\_cycles.c}: 4096 square roots, each followed by an independent binary-search reference root, run in the simulator with \code{mcycle}): 1\,413\,213 cycles with the 2-bit unit, 1\,445\,981 with the 1-bit unit and 2\,089\,254 with the software routine (all three results correct). The reference search, which is the same in every case, dominates the total, so the whole-program gain is smaller (1.48$\times$ and 1.44$\times$) than the gain on the square roots alone: the square-root part falls from about 165 to about 9 (2-bit) or 17 (1-bit) cycles per call, and the 4096 calls save 676\,041 and 643\,273 cycles respectively. An earlier version of this report quoted different demo counts that could not be reproduced; they were replaced by these.
+
+\section{FPGA results}
+\textbf{Important limitation.} Vivado/Quartus were \emph{not available} in the environment where this was produced, so \textbf{no place-and-route, timing or power numbers exist}. Area was measured with an open-source flow (Yosys with the slang front end, \code{synth\_xilinx -family xc7 -abc9}, mapping to the same 7-series primitives). Absolute LUT counts differ from Vivado's (different optimiser), but before/after use the identical flow. The complete Vivado flow (synthesis, implementation, utilisation/timing/power reports) is provided and untested here: \code{scripts/fpga\_vivado.tcl}.
+
+\textbf{Setup.} Top level \code{fpga/fpga\_top.sv}: reset synchroniser, CVE2 (same configuration as the testbench), 8\,KiB dual-port block RAM initialised with a demo program, LED register. Part \code{xc7z010clg400-1} (Zybo Z7-10), clock constraint 125\,MHz / 8.000\,ns on \code{clk\_i} (\code{fpga/zybo\_z7\_10.xdc}). The simulation clock-gate model is replaced by a pass-through (\code{fpga/cve2\_clock\_gate\_fpga.sv}); \code{SYNTHESIS} is defined; tracer files are excluded (\code{files\_fpga.f}). ``Before'' is the original core (\code{make\_baseline.sh}) with the software demo, ``after'' the modified core with the instruction.
+
+\begin{center}\small
+\begin{tabular}{lrrr}\toprule
+Yosys / xc7 mapping, whole \code{fpga\_top} & before & after & change\\\midrule
+LUTs (LUT2--LUT6) & 3817 & 4055 & +238 (+6.2\,\%)\\
+Flip-flops (FDCE/FDPE) & 1899 & 1969 & +70 (+3.7\,\%)\\
+CARRY4 & 71 & 77 & +6\\
+DSP48E1 & 1 & 1 & 0\\
+Block RAM (RAMB36E1) & 2 & 2 & 0\\
+\midrule
+\code{cve2\_isqrt} alone & \multicolumn{3}{r}{109 LUTs, 70 FFs, 6 CARRY4, 0 DSP, 0 BRAM}\\
+\bottomrule\end{tabular}\end{center}
+The 70 FFs equal the unit's state exactly. The whole-design LUT increase (238) is larger than the unit alone (109): the rest is decode, result/valid muxes, the ID-stage control and optimiser noise between the two runs; I did not separate these further. The multiplier DSP is unchanged: the unit needs no DSP and no BRAM.
+
+\textbf{Timing and power (not measured).} The unit's critical path is operand mux $\to$ 19-bit subtract (5--6 CARRY4) $\to$ sign $\to$ register enable/mux, roughly three LUT levels plus a short carry chain, which I \emph{expect} to be well below the core's existing worst paths (register-file read $\to$ ALU/branch/LSU address), and the only change to a core path is one extra mux input on \code{result\_ex}/\code{ex\_valid}. This is an expectation, not a result; the slack and $f_{max}$ must come from \code{fpga\_vivado.tcl} (\code{fmax.txt}). For power, the unit's registers have clock enables and are idle unless an isqrt runs, so dynamic power should rise only marginally for programs without the instruction (extra clock load of 70 FFs); the FPGA clock gate is a pass-through, so no gating saving exists either before or after. Not measured.
+
+\section{Trade-offs and alternatives}
+\textbf{This design} (1 bit/cycle, stand-alone): small (109 LUT, 70 FF, no DSP), short path, 17 cycles, constant latency, the existing ALU/multdiv are untouched (low risk). It costs 70 dedicated FFs and a second subtractor that idles most of the time.
+
+Alternatives (estimates, not implemented):
+\begin{itemize}
+\item \textbf{Fully combinational / unrolled (1 cycle):} 16 chained 19-bit subtract-select stages: roughly 16$\times$ the adder logic (order of 1000+ LUTs) and a path of 16 carry chains (tens of ns) that would cap $f_{max}$ for the whole core unless declared multi-cycle or pipelined; saves $\sim$16 cycles per isqrt. Only worth it if isqrt dominates the workload.
+\item \textbf{2 bits per cycle (implemented as \code{IterPerCycle=2}):} two chained subtract stages per cycle; measured +35 LUT, +5 CARRY4 for the unit, path about 2$\times$ longer; cycles 17 $\to$ 9. A good middle point if $f_{max}$ has slack.
+\item \textbf{Reuse the ALU adder:} run the subtraction through the existing ALU adder like \code{multdiv\_slow} does. Saves the dedicated subtractor ($\sim$30--60 LUT) but adds operand muxes in the critical ALU path, uses the intermediate-value registers, and blocks the ALU; cycles stay $\approx$17--18. Smaller but intrusive.
+\item \textbf{Newton--Raphson with the multiplier/divider:} few cycles per step but needs an initial estimate and several multiplies/divisions ; result requires a final correction step; larger control, no clear win.
+\item \textbf{Early termination:} skip leading zero bit pairs (count leading zeros of \code{rs1}); variable latency 1--17 cycles, average much lower for small operands, but the latency now depends on data (timing side channel, and the core's fixed-time guarantees no longer hold) and the unit gains a shifter.
+\item \textbf{Software only} (baseline): zero area, $\sim$150 cycles.
+\end{itemize}
+
+\textbf{Unexpected.} (i) My first stand-in testbench produced a 38\,GB VCD because of the RVFI CSR debug vectors; the supplied \code{tracing\_off} config fixes this (the final VCD is $\sim$60\,MB for 20\,000 cycles). (ii) In CVE2 the boot address is the first PC and \code{mtvec} resets to it, so the start-up code places the vector table at 0 and the code at 0x80. (iii) The Yosys-native Verilog front end cannot parse this core (unpacked-array ports); the slang front end was needed. (iv) The whole-design LUT delta exceeds the unit's own LUT count (see above).
+
+\section{How to reproduce}
+\textbf{Simulation} (Ubuntu 24.04, Verilator 5.020, \code{gcc-riscv64-unknown-elf}): \code{make test}; \code{make full}; \code{make unit}. Outputs in \code{build/}: trace \code{<test>\_00000000.log}, waveform \code{<test>.vcd}; figure: \code{python3 scripts/plot\_waves.py build/hw\_isqrt.vcd report/waves.png}.
+
+\textbf{FPGA with Vivado (ML Standard, 2022.2 or newer; not run by me):}
+\begin{enumerate}
+\item \code{vivado -mode batch -source scripts/fpga\_vivado.tcl -tclargs after . fpga/demo\_hw.hex}
+\item \code{scripts/make\_baseline.sh} then \code{vivado -mode batch -source scripts/fpga\_vivado.tcl -tclargs before build/baseline fpga/demo\_sw.hex}
+\item Read \code{build/vivado\_<tag>/utilization.rpt}, \code{timing\_summary.rpt}, \code{power.rpt}, \code{fmax.txt}. The optional 4th argument changes the clock period (default 8.000\,ns).
+\end{enumerate}
+\textbf{Open-source area numbers used above:} \code{pip install yowasp-yosys} (Yosys 0.71); \code{scripts/fpga\_yosys.sh . fpga/demo\_hw.hex build/syn/mod}, \code{scripts/make\_baseline.sh}, \code{scripts/fpga\_yosys.sh build/baseline fpga/demo\_sw.hex build/syn/base}, \code{scripts/isqrt\_unit\_yosys.sh}. Demo images: \code{scripts/build\_demo.sh}.
+
+\section{Microarchitecture}
+\textbf{The CVE2 core.} CVE2 is a small in-order RV32IMC core with two pipeline stages (Figure~\ref{fig:cpu}). The \emph{IF stage} fetches through a prefetch buffer and expands compressed instructions. The \emph{ID/EX stage} decodes, reads the register file, executes and writes back in one stage: the ALU, the multiplier/divider (\code{RV32MFast}) and the load/store unit (LSU) sit side by side, one result mux selects what is written to \code{rd}, and the ID controller decides when an instruction is allowed to leave the stage. There is no separate write-back stage and no forwarding network. Slow operations (divide, loads) keep the instruction in ID/EX and stall the stage until the unit signals \code{ex\_valid}.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{fig_cpu.pdf}
+\caption{Where the \code{isqrt} unit sits. It is a fourth execution unit next to the ALU, multiplier/divider and LSU, driven by the same decoded controls and operand bus, with its result entering the result mux and a \code{valid} signal returning to the ID controller (the same arrangement as the divider).}\label{fig:cpu}
+\end{figure}
+
+\textbf{How the new unit cooperates with the rest of the core.}
+\begin{enumerate}
+\item \emph{Fetch.} Unchanged; the prefetch buffer keeps filling during the stall, so the next instruction is ready when it ends.
+\item \emph{Decode.} The decoder recognises opcode \code{0x0b} and checks that funct3, funct7 and rs2 are all zero. A legal encoding sets \code{rf\_ren\_a} and \code{rf\_we} and raises \code{isqrt\_sel} (static, picks the result source) and \code{isqrt\_en} (dynamic, only for a valid instruction that is not illegal). Any other custom-0 encoding takes the existing illegal-instruction path.
+\item \emph{Operand.} \code{rs1} reaches the unit on the operand bus that already feeds the multiplier/divider, so register-file read, forwarding and operand muxing are reused unchanged.
+\item \emph{Execute and stall.} In the first cycle the ID controller sees \code{isqrt\_en}, moves to its \code{MULTI\_CYCLE} state, asserts \code{stall\_isqrt} (hence \code{stall\_id}) and suppresses the register write, exactly as for \code{div}. The unit starts in that very first cycle.
+\item \emph{Retire.} When the unit raises \code{valid\_o}, the result mux (selected by \code{isqrt\_sel}) delivers \code{root} to the register file, \code{ex\_valid} releases the stall, \code{rf\_we} fires in that cycle and the instruction counts once in \code{minstret}.
+\item \emph{Exceptions, interrupts, debug.} They are accepted by the controller only when ID/EX is not stalled, so they wait for a running \code{isqrt} (worst case the unit's latency), as they do for \code{div}. A flush of the instruction drops \code{en\_i}; the unit goes back to idle and the instruction restarts from \code{rs1} when it is executed again. No architectural state other than \code{rd} is touched, so there is nothing to undo.
+\item \emph{Hazards.} With one execution stage, a following instruction that reads \code{rd} simply starts after the write; no extra interlock or forwarding is needed.
+\end{enumerate}
+
+\textbf{Interface signals added between the unit and the core.}
+\begin{center}\small
+\begin{tabular}{lll}\toprule
+Signal & Direction & Meaning\\\midrule
+\code{isqrt\_sel} & decoder $\to$ ex block & static: this instruction is a legal \code{isqrt}; selects the result source\\
+\code{isqrt\_en} & decoder/ID $\to$ unit & dynamic: instruction is valid and executing; starts and holds the operation\\
+\code{op\_a} & register file $\to$ unit & \code{rs1} (shared with the multiplier/divider operand bus)\\
+\code{valid\_o} & unit $\to$ \code{ex\_valid} & result final for one cycle; releases the stall and enables \code{rf\_we}\\
+\code{result\_o} & unit $\to$ result mux & $\{16'b0,\ root\}$\\
+\code{stall\_isqrt} & ID controller & keeps the instruction in ID/EX until \code{valid\_o}\\\bottomrule
+\end{tabular}\end{center}
+
+\section{Block diagram of the square-root unit}
+Figure~\ref{fig:unit} shows the datapath of \code{cve2\_isqrt}. Three registers hold the state of the digit-by-digit algorithm: \code{x\_q} (the operand bits still to be consumed, two per step), \code{rem\_q} (running remainder, at most $2\cdot root$ so 17 bits) and \code{root\_q} (the result being built, one bit appended per step). Each step forms \code{rem\_sh = \{rem, next pair\}} and \code{trial = \{root, 01\}}, subtracts them in one 19-bit carry chain, and uses the sign of the difference (\code{ge}) both to choose the new remainder and as the new root bit. Three small muxes substitute \code{rs1}, 0 and 0 for the registers while the unit is idle, which is why the first step happens in the cycle the instruction arrives and no load cycle is needed. A two-state FSM with a 4-bit counter and a \code{done\_q} flag sequences the steps; the result is read from the \code{root\_q} register, so the register-file write port is not on the iteration path.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{fig_unit.pdf}
+\caption{Datapath and control of \code{cve2\_isqrt}. Purple = registers, grey = combinational logic, red = the subtractor that dominates the delay.}\label{fig:unit}
+\end{figure}
+
+\begin{center}\small
+\begin{tabular}{lcc}\toprule
+ & \code{IterPerCycle=1} & \code{IterPerCycle=2} (default)\\\midrule
+Steps per clock & 1 & 2 (two subtractors in series)\\
+Compute cycles / total latency & 16 / 17 & 8 / 9\\
+Counter start value (\code{N-2}) & 14 & 6\\
+\code{x\_q} shift per clock & 2 bits & 4 bits\\
+Registers (flip-flops) & 70 & 68\\
+Unit area (Yosys, xc7) & 109 LUT, 6 CARRY4 & 144 LUT, 11 CARRY4\\
+Longest logic path & one 19-bit carry chain & two in series\\\bottomrule
+\end{tabular}\end{center}
+
+\textbf{Worked example, \code{isqrt(1000000)} = 1000} (\code{IterPerCycle=1}; with 2 the rows are processed in pairs, two per clock):
+\begin{center}\small
+\begin{tabular}{rrcrrrlr}\toprule
+cycle & step & pair & \code{rem\_sh} & \code{trial} & \code{ge} & \code{root} (binary) & \code{rem}\\\midrule
+0 & 1 & 00 & 0 & 1 & 0 & \code{0} & 0\\
+1 & 2 & 00 & 0 & 1 & 0 & \code{0} & 0\\
+2 & 3 & 00 & 0 & 1 & 0 & \code{0} & 0\\
+3 & 4 & 00 & 0 & 1 & 0 & \code{0} & 0\\
+4 & 5 & 00 & 0 & 1 & 0 & \code{0} & 0\\
+5 & 6 & 00 & 0 & 1 & 0 & \code{0} & 0\\
+6 & 7 & 11 & 3 & 1 & 1 & \code{1} & 2\\
+7 & 8 & 11 & 11 & 5 & 1 & \code{11} & 6\\
+8 & 9 & 01 & 25 & 13 & 1 & \code{111} & 12\\
+9 & 10 & 00 & 48 & 29 & 1 & \code{1111} & 19\\
+10 & 11 & 00 & 76 & 61 & 1 & \code{11111} & 15\\
+11 & 12 & 10 & 62 & 125 & 0 & \code{111110} & 62\\
+12 & 13 & 01 & 249 & 249 & 1 & \code{1111101} & 0\\
+13 & 14 & 00 & 0 & 501 & 0 & \code{11111010} & 0\\
+14 & 15 & 00 & 0 & 1001 & 0 & \code{111110100} & 0\\
+15 & 16 & 00 & 0 & 2001 & 0 & \code{1111101000} & 0\\
+\bottomrule\end{tabular}\end{center}
+Cycle 16 presents \code{root} $=1111101000_2=1000$ with \code{valid\_o}=1; the remaining \code{rem}=0 confirms $1000^2=10^6$.
+
+\subsection*{What ``2 bits per cycle'' means}
+The operand \code{rs1} has 32 bits, but the result has at most 16 bits. The algorithm finds the result one bit at a time, most significant bit first; each step consumes two operand bits and does one subtract-and-compare. The parameter \code{IterPerCycle} says how many of these steps are performed within one clock cycle (Figure~\ref{fig:bits}). With \code{IterPerCycle=1} one result bit is found per clock (16 steps, 16 clocks); with \code{IterPerCycle=2} two result bits are found per clock (8 clocks), written ``2-bit version'' in this report.
+
+\textbf{What it does \emph{not} mean.} It is not a 2-bit processor, a 2-bit operand or a 2-bit datapath. Nothing gets narrower: \code{rs1} is still 32 bits, \code{x\_q} 32, \code{rem\_q} 17, \code{root\_q} 16, the subtractor 19 bits and the result 16 bits. ``Two bits'' only counts how many \emph{result bits are finished in one clock cycle}. Both settings return exactly the same result for every operand (checked for all 65\,536 boundaries and $10^6$ random operands with each setting), so the choice only trades cycles for hardware and path length.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{fig_bits.pdf}
+\caption{One versus two steps per clock. In the 2-bit version the result of step A (bit $k$) is the input of step B (bit $k+1$) within the same clock cycle.}\label{fig:bits}
+\end{figure}
+
+\textbf{Consequences.}
+\begin{itemize}
+\item \emph{Cycles:} 16 steps take 16 clocks with one step per clock and 8 clocks with two, plus one cycle in which the result is written to \code{rd}: 17 versus 9 cycles per instruction.
+\item \emph{Hardware:} step B is a second copy of the compare/subtract/select logic (a second 19-bit subtractor, about +35 LUT and +5 CARRY4), and the operand register shifts by 4 bits instead of 2 per clock.
+\item \emph{Timing:} step B cannot start before step A has finished, so the two carry chains are in series and the longest logic path (the slowest path between two flip-flops, which sets the minimum clock period) is about twice as long. Whether this still meets the 8\,ns clock was not measured; \code{IterPerCycle=1} is the fallback.
+\item \emph{Example:} for \code{isqrt(144)} = 12 = \code{1100}$_2$ the 1-bit unit finds the result bits one per clock, the 2-bit unit finds \code{11} in the first clock and \code{00} in the second.
+\end{itemize}
+
+\subsection*{What is a ``step''? A worked example}
+One \emph{step} is one pass of the following procedure; it finishes exactly one bit of the result (the loop in Section 1, Design):
+\begin{enumerate}
+\item take the next two bits of the operand (\code{pair}) and shift them into the remainder: \code{rem\_sh = rem*4 + pair};
+\item form the trial value \code{trial = root*4 + 1};
+\item subtract and compare: is \code{rem\_sh} $\ge$ \code{trial}?\ (this gives \code{ge});
+\item if yes, the new result bit is 1 and the new remainder is \code{rem\_sh - trial}; if no, the bit is 0 and the remainder stays \code{rem\_sh};
+\item append the bit to \code{root}.
+\end{enumerate}
+\textbf{Example: \code{isqrt(144)}.} In 32 bits, $144=0000\ldots0\,10\,01\,00\,00_2$, so the 16 bit pairs are twelve times \code{00}, then \code{10}, \code{01}, \code{00}, \code{00}. In steps 1--12 the pair is \code{00}, \code{rem\_sh}=0 is smaller than \code{trial}=1, so the result bit is 0 and nothing changes. The interesting steps are:
+\begin{center}\small
+\begin{tabular}{rcrrcll}\toprule
+step & pair & \code{rem\_sh} & \code{trial} & \code{ge} & new \code{root} & new \code{rem}\\\midrule
+13 & \code{10} & 2 & 1 & 1 & \code{1} & 1\\
+14 & \code{01} & 5 & 5 & 1 & \code{11} & 0\\
+15 & \code{00} & 0 & 13 & 0 & \code{110} & 0\\
+16 & \code{00} & 0 & 25 & 0 & \code{1100} = 12 & 0\\\bottomrule
+\end{tabular}\end{center}
+\textbf{How the two versions schedule the same 16 steps.}
+\begin{center}\small
+\begin{tabular}{lp{5.2cm}p{6.2cm}}\toprule
+ & \code{IterPerCycle=1} (17 cycles) & \code{IterPerCycle=2} (9 cycles)\\\midrule
+Cycle 0 & step 1 & steps 1 and 2 (A and B)\\
+\dots & one step per cycle & two steps per cycle\\
+Cycle 6 & step 7 & \textbf{step 13 (A) then step 14 (B)}: A gives \code{rem}=1, \code{root}=\code{1}; B starts from these values, in the same cycle, and gives \code{rem}=0, \code{root}=\code{11}\\
+Cycle 7 & step 8 & steps 15 and 16: \code{root}=\code{1100}\\
+Cycle 8 & step 9 & \code{valid\_o}=1, 12 written to \code{rd}\\
+Cycle 15 & step 16 & ---\\
+Cycle 16 & \code{valid\_o}=1, 12 written to \code{rd} & ---\\\bottomrule
+\end{tabular}\end{center}
+Step B in cycle 6 needs the remainder and root produced by step A \emph{in the same cycle}; there is no register between A and B, which is why they form a chain of two subtractors.
+
+\textbf{What was done in this work.} The unit was first built with one step per clock. To get the faster version, a second copy of the step logic (\code{rem\_sh}, \code{trial}, subtract, select, signals \code{rem\_2}/\code{root\_2} in \code{cve2\_isqrt.sv}) was chained behind the first, whose outputs \code{rem\_1}/\code{root\_1} feed it directly; the operand register \code{x\_q} now shifts by 4 instead of 2 bits per clock, the iteration counter starts at $N-2=6$ instead of 14, and a parameter \code{IterPerCycle} selects the version (the hardware for step B is simply not used when it is 1). Both settings pass the same unit test and the same core tests, and give the 17- and 9-cycle latencies measured in the Performance section.
+
+\subsection*{Subtractor, comparator and CARRY4}
+\textbf{Subtractor.} Hardware subtracts by adding: $a-b=a+\bar b+1$, where $\bar b$ is $b$ with every bit inverted. Each bit position uses a full adder (here with the inverted bit $\bar b$ as second input): $sum=a\oplus \bar b\oplus c_{in}$ and $c_{out}=$ majority$(a,\bar b,c_{in})$; the carry out of one bit is the carry in of the next, so the carry has to \emph{ripple} from the least to the most significant bit. 
+
+\textbf{Worked example in 4 bits, and where the minus sign goes.} The numbers are written in two's complement: a 4-bit pattern $d_3d_2d_1d_0$ means $-8d_3+4d_2+2d_1+d_0$, so \code{1110} $=-8+4+2=-2$. There is no separate ``minus'' wire; a negative result shows up as (i) a result pattern that is the two's complement of the true value and (ii) a carry out of 0. Each row below adds $a$, $\bar b$ and the carry in $c_{in}$ for one bit position (bit 0 first):
+\begin{center}\small
+\begin{tabular}{l|cccc|cccc}\toprule
+ & \multicolumn{4}{c|}{$5-3$: $a$=\code{0101}, $\bar b$=\code{1100}} & \multicolumn{4}{c}{$3-5$: $a$=\code{0011}, $\bar b$=\code{1010}}\\
+bit & $a$ & $\bar b$ & $c_{in}$ & sum / $c_{out}$ & $a$ & $\bar b$ & $c_{in}$ & sum / $c_{out}$\\\midrule
+0 & 1 & 0 & 1 & 0 / 1 & 1 & 0 & 1 & 0 / 1\\
+1 & 0 & 0 & 1 & 1 / 0 & 1 & 1 & 1 & 1 / 1\\
+2 & 1 & 1 & 0 & 0 / 1 & 0 & 0 & 1 & 1 / 0\\
+3 & 0 & 1 & 1 & 0 / 1 & 0 & 1 & 0 & 1 / 0\\\midrule
+result & \multicolumn{4}{c|}{\code{0010} = 2, carry out \textbf{1}} & \multicolumn{4}{c}{\code{1110} = $-2$, carry out \textbf{0}}\\\bottomrule
+\end{tabular}\end{center}
+So $0011+1010+1=\code{0}\,\code{1110}$: the four result bits are \code{1110}, which read as a 4-bit two's-complement number is $-2$ (also $14=16-2$), and the carry out is 0. The rule is: \emph{carry out 1 means $a\ge b$ (no borrow, result is correct); carry out 0 means $a<b$ (borrow, the minus sign is hidden in the pattern \code{1110}).} In this unit both operands are first extended with a leading 0 bit to 20 bits, so a negative difference always has the top bit \code{diff[19]} $=1$ (it is the ``sign bit'' of the 20-bit result). The unit never needs the numerical value of a negative difference: it only uses that top bit as the decision, and when it is 1 the difference is thrown away and the remainder stays \code{rem\_sh}.
+
+\textbf{Comparator.} The unit has no separate comparator. ``Is \code{rem\_sh} $\ge$ \code{trial}?'' is the same question as ``does the subtraction \emph{not} go below zero?'', i.e.\ a carry out of 1 in the example above. Both operands are 19 bits and zero-extended to 20, so the top bit of the difference (\code{diff[19]}) is 1 exactly when the result is negative, and \code{ge = ~diff[19]}. One subtractor therefore delivers both the new remainder (\code{diff}) and the decision (\code{ge}); \code{ge} then selects whether the remainder register takes \code{diff} or keeps \code{rem\_sh}, and is shifted into \code{root}.
+
+\textbf{CARRY4.} In a Xilinx 7-series FPGA a long carry chain built from ordinary LUTs and routing would be slow. Each slice therefore contains a dedicated primitive, the \code{CARRY4}, which handles 4 bit positions: a LUT per bit computes whether the bit propagates the carry ($a\oplus\bar b$), and a fast multiplexer in the CARRY4 passes the carry on or generates a new one. The carry leaves the CARRY4 on a dedicated wire to the CARRY4 above it, so it moves much faster than through ordinary logic. A 20-bit subtraction needs $20/4=5$ CARRY4 cells (Figure~\ref{fig:carry}). This is visible in the synthesis result: the 1-bit unit uses 6 CARRY4 (5 for the subtractor plus one for a small adder, presumably the 4-bit counter), the 2-bit unit 11 (ten for two subtractors plus the same extra one). It is also the reason why two subtractors in series make the longest logic path about twice as long.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{fig_carry.pdf}
+\caption{The 19-bit (20 positions) subtraction \code{rem\_sh - trial} on 5 CARRY4 cells. The LUTs prepare the propagate signals; the carry (dark arrows) runs along the dedicated carry wire from the carry-in (set to 1 for a subtraction) through all five cells; the carry out gives \code{ge}.}\label{fig:carry}
+\end{figure}
+
+\section{Verification in detail}
+\textbf{Strategy.} The unit is checked at two levels so that errors can be attributed: first in isolation against a bit-exact model (the arithmetic and its handshake), then inside the unmodified-testbench core (decode, stall, retire, register file, traps). Reference results always come from an independent integer implementation (\code{isqrt\_ref} in C, \code{ref\_sqrt} in SystemVerilog), never from the unit itself.
+
+\begin{center}\small
+\begin{tabular}{p{2.4cm}p{4.4cm}p{8.8cm}}\toprule
+Level & Stimulus & What it proves\\\midrule
+Unit test (\code{make unit}) & All $65\,536$ root boundaries ($k^2-1$, $k^2$, $k^2+k$, $k^2+2k$), $10^6$ random operands, back-to-back and spaced operations, abandon after 1..20 cycles & Arithmetic exact for every result value; latency exactly 9 (17) cycles when back to back; \code{valid\_o} is a one-cycle pulse; an abandoned operation never produces \code{valid\_o} and a restart gives a correct result. Run for both \code{IterPerCycle} values: 1\,262\,163 operations, 0 errors each.\\
+Core, directed (\code{make test}) & Special values, 6144 boundaries, 4000 random operands & Decode, operand path and write-back give the same answers as the C model through the real pipeline.\\
+Core, register matrix & All $32\times32$ \code{rd}/\code{rs1} pairs, run-time assembled and executed after \code{fence.i} & Register addressing in decoder and register file, including \code{rd=rs1}, \code{rd=x0}, \code{rs1=x0}; the trap handler saves all registers so any register can be used.\\
+Core, illegal encodings & Other funct3, every single funct7/rs2 bit, random combinations, custom-1/2/3; \code{make full}: all $32\,767$ other custom-0 encodings & Exactly one encoding is legal; every other one traps with the right \code{mcause}, \code{mepc}, \code{mtval} and leaves \code{rd} untouched.\\
+Core, hazards & Result used by the next \code{addi}/\code{slli}/\code{sw}/\code{divu}/\code{mul}; operand from \code{lw}/\code{divu}/\code{mul}; chained and independent \code{isqrt}; branch on result & Stall and retire interact correctly with ALU, LSU and multiplier/divider; no stale or early value.\\
+Core, \code{minstret} & Delta over an \code{isqrt} equals the delta over a \code{nop} & The instruction retires exactly once.\\
+Baseline & Same programs on the unmodified core & \code{sw\_isqrt} passes, \code{hw\_isqrt} stops at an illegal instruction: the tests really depend on the new hardware.\\\bottomrule
+\end{tabular}\end{center}
+
+\textbf{Why this covers the arithmetic (and how tests pass).} A digit-by-digit root can only go wrong where a trial comparison is decided. $k^2-1$ and $k^2$ flip the comparison at every possible result, $k^2+k$ and $k^2+2k$ give the largest remainders, and the random operands cover all bit positions, so every comparison outcome at every step is exercised; any overflow of the 17-bit remainder would corrupt a result in the full sweep. A test passes only if no error is printed and the testbench exits with code 0; the RVFI tracer log was also used to confirm the \code{isqrt} mnemonic, operands and register numbers.
+
+\textbf{Problems found while verifying (and fixed).}
+\begin{itemize}
+\item The first start-up code trapped at reset: the first PC is the boot address and \code{mtvec} resets to it, so the vector table was moved to address 0 and the code to \code{0x80}, matching the supplied testbench.
+\item The \code{minstret} check was first written with separate counter reads whose overhead differed; it now compares the \code{isqrt} delta with a \code{nop} delta inside one assembler block.
+\item In the performance loop the compiler removed the loop-overhead baseline; the report therefore gives the instruction latency and whole-loop figures only.
+\item A first waveform run produced a $38$\,GB trace because of RVFI CSR vectors; the supplied waveform configuration removes them ($\approx$60\,MB per run).
+\item The unit test expected 16 cycles for every operation; the correct figure is 16 for an isolated operation and 17 back to back (the retire cycle blocks a new start). The test, not the unit, was wrong; the expected value is now derived from \code{IterPerCycle}.
+\end{itemize}
+
+\textbf{Limits of the verification.} (i) The supplied testbench has no interrupt, debug or wait-state stimulus, so those interactions are argued from the controller structure (above) but not simulated. (ii) No formal proof and no code-coverage tool were run; coverage is by exhaustive enumeration of the input space that matters (all results, all register numbers, all other custom-0 encodings) rather than by measured line/branch coverage. (iii) Only Verilator was used; no second simulator. (iv) Gate-level and on-board behaviour are untested. A natural extension would be a SystemVerilog assertion bind that checks \code{valid\_o} $\Leftrightarrow$ retire and a constrained-random run with random bus wait states.
+
+\section{Notes}
+\begin{itemize}
+\item \textbf{Why a digit-by-digit unit.} It needs one subtractor, no multiplier and no table, has constant latency, and its operand/result registers are small, which suits a small core. Alternatives are compared in the trade-off section.
+\item \textbf{Why the result is registered.} Presenting \code{root} combinationally in the last compute cycle would save one cycle per instruction but puts the whole iteration, the result mux and the register-file write on one path; a registered result keeps the new logic off the core's existing critical paths.
+\item \textbf{Constant latency.} The cycle count does not depend on the operand, which keeps timing predictable and avoids a data-dependent timing channel.
+\item \textbf{Parameter choice.} \code{IterPerCycle=2} is the default for speed; if post-implementation timing shows the doubled carry chain limits the core clock, set it to 1 (17 cycles, shorter path).
+\item \textbf{Licence and provenance.} CVE2 is Apache-2.0 and is kept with its headers; \code{NOTICE} lists the modifications. The testbench files are used unmodified.
+\item \textbf{What is not done.} Vivado synthesis, timing and power were not executed (the area numbers are Yosys estimates); the constraints and pin assignments for the Zybo Z7-10 board have not been tried on hardware.
+\end{itemize}
+\end{document}

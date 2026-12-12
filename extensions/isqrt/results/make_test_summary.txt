@@ -1,0 +1,19 @@
+echo "" > Vtb_top__ALL.verilator_deplist.tmp
+Archive ar -rcs Vtb_top__ALL.a Vtb_top.o Vtb_top__Dpi_Export__0.o Vtb_top___024root__DepSet_h7f86b803__0.o Vtb_top___024root__DepSet_h9ad02603__0.o Vtb_top___024root__DepSet_h9ad02603__1.o Vtb_top__Dpi.o Vtb_top__Trace__0.o Vtb_top__ConstPool_0.o Vtb_top___024root__Slow.o Vtb_top___024root__DepSet_h7f86b803__0__Slow.o Vtb_top___024root__DepSet_h9ad02603__0__Slow.o Vtb_top___024root__DepSet_h9ad02603__1__Slow.o Vtb_top__Syms.o Vtb_top__Trace__0__Slow.o Vtb_top__TraceDecls__0__Slow.o
+g++     tb_main.o verilated.o verilated_dpi.o verilated_vcd_c.o verilated_threads.o Vtb_top__ALL.a    -pthread -lpthread -latomic   -o Vtb_top
+rm Vtb_top__ALL.verilator_deplist.tmp
+sw_isqrt: PASSED
+[tb] PASS (exit code 0)
+  directed values done
+  boundaries: 6144 values of k done
+  4000 random operands done
+  all 1024 rd/rs1 combinations done
+  222 illegal encodings trap correctly
+  hazard / forwarding / neighbour tests done
+  isqrt latency (back-to-back): 17 cycles per instruction
+  PERF loop of 256 operands (load, isqrt, accumulate, loop control):
+  PERF   hw 24 cycles/iteration, sw 149 cycles/iteration, speed-up 6.20x
+  PERF   instruction alone: 17 cycles; software call 149 cycles (incl. call/loop) -> 8.76x
+hw_isqrt: PASSED
+[tb] PASS (exit code 0)
+ALL TESTS PASSED

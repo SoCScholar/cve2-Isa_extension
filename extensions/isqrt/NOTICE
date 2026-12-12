@@ -1,0 +1,5 @@
+This project modifies and redistributes the CVE2 core from the OpenHW Group
+(https://github.com/openhwfoundation/cve2, Apache-2.0; portions lowRISC / ETH Zurich /
+University of Bologna). Original copyright notices in cve2/ are kept unchanged.
+New files (cve2_isqrt.sv, fpga/, sw/, scripts/, unit_tb/) and the modifications listed in
+scripts/isqrt_rtl.patch are licensed under Apache-2.0 as well.

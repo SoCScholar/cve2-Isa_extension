@@ -1,0 +1,485 @@
+
+--- a/cve2/rtl/cve2_core.sv	2026-12-11 13:54:38.048600829 +0100
++++ b/cve2/rtl/cve2_core.sv	2026-12-11 13:54:38.053110690 +0100
+@@ -207,6 +207,8 @@
+   logic        div_en_ex;
+   logic        mult_sel_ex;
+   logic        div_sel_ex;
++  logic        isqrt_en_ex;
++  logic        isqrt_sel_ex;
+   md_op_e      multdiv_operator_ex;
+   logic [1:0]  multdiv_signed_mode_ex;
+   logic [31:0] multdiv_operand_a_ex;
+@@ -432,6 +434,8 @@
+     .div_en_ex_o             (div_en_ex),
+     .mult_sel_ex_o           (mult_sel_ex),
+     .div_sel_ex_o            (div_sel_ex),
++    .isqrt_en_ex_o           (isqrt_en_ex),
++    .isqrt_sel_ex_o          (isqrt_sel_ex),
+     .multdiv_operator_ex_o   (multdiv_operator_ex),
+     .multdiv_signed_mode_ex_o(multdiv_signed_mode_ex),
+     .multdiv_operand_a_ex_o  (multdiv_operand_a_ex),
+@@ -553,6 +557,8 @@
+     .div_en_i             (div_en_ex),
+     .mult_sel_i           (mult_sel_ex),
+     .div_sel_i            (div_sel_ex),
++    .isqrt_en_i           (isqrt_en_ex),
++    .isqrt_sel_i          (isqrt_sel_ex),
+     .multdiv_signed_mode_i(multdiv_signed_mode_ex),
+     .multdiv_operand_a_i  (multdiv_operand_a_ex),
+     .multdiv_operand_b_i  (multdiv_operand_b_ex),
+
+--- a/cve2/rtl/cve2_decoder.sv	2026-12-11 13:54:38.049023562 +0100
++++ b/cve2/rtl/cve2_decoder.sv	2026-12-11 13:54:38.053633255 +0100
+@@ -76,6 +76,10 @@
+   output logic                     mult_sel_o,            // as above but static, for data muxes
+   output logic                     div_sel_o,             // as above but static, for data muxes
+ 
++  // Custom isqrt instruction
++  output logic                     isqrt_en_o,            // perform integer square root
++  output logic                     isqrt_sel_o,           // as above but static, for data muxes
++
+   output cve2_pkg::md_op_e         multdiv_operator_o,
+   output logic [1:0]               multdiv_signed_mode_o,
+ 
+@@ -243,6 +247,19 @@
+       // Jumps //
+       ///////////
+ 
++      ///////////////////////////////////////////////////
++      // custom-0: isqrt rd, rs1                       //
++      // Only funct7 = 0, rs2 = 0, funct3 = 0 is legal //
++      ///////////////////////////////////////////////////
++      OPCODE_CUSTOM0: begin
++        if ({instr[31:25], instr[24:20], instr[14:12]} == 15'b0) begin
++          rf_ren_a_o = 1'b1;
++          rf_we      = 1'b1;
++        end else begin
++          illegal_insn = 1'b1;
++        end
++      end
++
+       OPCODE_JAL: begin   // Jump and Link
+         jump_in_dec_o      = 1'b1;
+ 
+@@ -690,9 +707,22 @@
+     alu_multicycle_o   = 1'b0;
+     mult_sel_o         = 1'b0;
+     div_sel_o          = 1'b0;
++    isqrt_sel_o        = 1'b0;
+ 
+     unique case (opcode_alu)
+ 
++      ////////////////////////////////////////////////////////////////////////////////
++      // custom-0: isqrt. The ALU is not used by the instruction, it only has to be  //
++      // given a harmless operation (no multi-cycle ALU operation, no side effects). //
++      ////////////////////////////////////////////////////////////////////////////////
++      OPCODE_CUSTOM0: begin
++        alu_operator_o     = ALU_ADD;
++        alu_op_a_mux_sel_o = OP_A_REG_A;
++        alu_op_b_mux_sel_o = OP_B_IMM;
++        // static select, only set for the one legal encoding (must match the decoder above)
++        isqrt_sel_o        = ({instr_alu[31:25], instr_alu[24:20], instr_alu[14:12]} == 15'b0);
++      end
++
+       ///////////
+       // Jumps //
+       ///////////
+@@ -1171,6 +1201,7 @@
+   // do not enable multdiv in case of illegal instruction exceptions
+   assign mult_en_o = illegal_insn ? 1'b0 : mult_sel_o;
+   assign div_en_o  = illegal_insn ? 1'b0 : div_sel_o;
++  assign isqrt_en_o = illegal_insn ? 1'b0 : isqrt_sel_o;
+ 
+   // make sure instructions accessing non-available registers in RV32E cause illegal
+   // instruction exceptions
+
+--- a/cve2/rtl/cve2_ex_block.sv	2026-12-11 13:54:38.049105516 +0100
++++ b/cve2/rtl/cve2_ex_block.sv	2026-12-11 13:54:38.053693348 +0100
+@@ -29,6 +29,10 @@
+   input  logic                  mult_sel_i,            // static decoder output, for data muxes
+   input  logic                  div_sel_i,             // static decoder output, for data muxes
+   input  logic  [1:0]           multdiv_signed_mode_i,
++
++  // Integer square root (custom isqrt instruction); operand is multdiv_operand_a_i (= rs1)
++  input  logic                  isqrt_en_i,            // dynamic enable signal, for FSM control
++  input  logic                  isqrt_sel_i,           // static decoder output, for data muxes
+   input  logic [31:0]           multdiv_operand_a_i,
+   input  logic [31:0]           multdiv_operand_b_i,
+ 
+@@ -54,6 +58,8 @@
+   logic [33:0] alu_adder_result_ext;
+   logic        alu_cmp_result, alu_is_equal_result;
+   logic        multdiv_valid;
++  logic [31:0] isqrt_result;
++  logic        isqrt_valid;
+   logic        multdiv_sel;
+   logic [31:0] alu_imd_val_q[2];
+   logic [31:0] alu_imd_val_d[2];
+@@ -79,7 +85,7 @@
+ 
+   assign alu_imd_val_q = '{imd_val_q_i[0][31:0], imd_val_q_i[1][31:0]};
+ 
+-  assign result_ex_o  = multdiv_sel ? multdiv_result : alu_result;
++  assign result_ex_o  = isqrt_sel_i ? isqrt_result : (multdiv_sel ? multdiv_result : alu_result);
+ 
+   // branch handling
+   assign branch_decision_o  = alu_cmp_result;
+@@ -178,6 +184,20 @@
+   // Multiplier/divider may require multiple cycles. The ALU output is valid in the same cycle
+   // unless the intermediate result register is being written (which indicates this isn't the
+   // final cycle of ALU operation).
+-  assign ex_valid_o = multdiv_sel ? multdiv_valid : ~(|alu_imd_val_we);
++  assign ex_valid_o = isqrt_sel_i ? isqrt_valid :
++                      multdiv_sel ? multdiv_valid : ~(|alu_imd_val_we);
++
++  ////////////////////////
++  // Integer square root //
++  ////////////////////////
++
++  cve2_isqrt isqrt_i (
++    .clk_i   (clk_i),
++    .rst_ni  (rst_ni),
++    .en_i    (isqrt_en_i),
++    .op_a_i  (multdiv_operand_a_i),
++    .valid_o (isqrt_valid),
++    .result_o(isqrt_result)
++  );
+ 
+ endmodule
+
+--- a/cve2/rtl/cve2_id_stage.sv	2026-12-11 13:54:38.049267300 +0100
++++ b/cve2/rtl/cve2_id_stage.sv	2026-12-11 13:54:38.053802955 +0100
+@@ -75,6 +75,8 @@
+   output logic                      div_en_ex_o,
+   output logic                      mult_sel_ex_o,
+   output logic                      div_sel_ex_o,
++  output logic                      isqrt_en_ex_o,         // isqrt unit enable (dynamic)
++  output logic                      isqrt_sel_ex_o,        // isqrt result select (static)
+   output cve2_pkg::md_op_e          multdiv_operator_ex_o,
+   output logic  [1:0]               multdiv_signed_mode_ex_o,
+   output logic [31:0]               multdiv_operand_a_ex_o,
+@@ -256,6 +258,8 @@
+   logic        mult_en_id, mult_en_dec; // use integer multiplier
+   logic        div_en_id, div_en_dec;   // use integer division or reminder
+   logic        multdiv_en_dec;
++  logic        isqrt_en_id, isqrt_en_dec; // use isqrt unit (custom-0 instruction)
++  logic        stall_isqrt;
+   md_op_e      multdiv_operator;
+   logic [1:0]  multdiv_signed_mode;
+ 
+@@ -567,6 +571,8 @@
+     .div_en_o             (div_en_dec),
+     .mult_sel_o           (mult_sel_ex_o),
+     .div_sel_o            (div_sel_ex_o),
++    .isqrt_en_o           (isqrt_en_dec),
++    .isqrt_sel_o          (isqrt_sel_ex_o),
+     .multdiv_operator_o   (multdiv_operator),
+     .multdiv_signed_mode_o(multdiv_signed_mode),
+ 
+@@ -711,6 +717,7 @@
+   assign lsu_req         = instr_executing ? data_req_allowed & lsu_req_dec  : 1'b0;
+   assign mult_en_id      = instr_executing ? mult_en_dec                     : 1'b0;
+   assign div_en_id       = instr_executing ? div_en_dec                      : 1'b0;
++  assign isqrt_en_id     = instr_executing ? isqrt_en_dec                    : 1'b0;
+ 
+   assign lsu_req_o               = lsu_req;
+   assign lsu_we_o                = lsu_we;
+@@ -729,6 +736,7 @@
+ 
+   assign mult_en_ex_o                = mult_en_id;
+   assign div_en_ex_o                 = div_en_id;
++  assign isqrt_en_ex_o               = isqrt_en_id;
+ 
+   assign multdiv_operator_ex_o       = multdiv_operator;
+   assign multdiv_signed_mode_ex_o    = multdiv_signed_mode;
+@@ -788,6 +796,7 @@
+     id_fsm_d                = id_fsm_q;
+     rf_we_raw               = rf_we_dec;
+     stall_multdiv           = 1'b0;
++    stall_isqrt             = 1'b0;
+     stall_jump              = 1'b0;
+     stall_branch            = 1'b0;
+     stall_alu               = 1'b0;
+@@ -817,6 +826,13 @@
+                 stall_multdiv = 1'b1;
+               end
+             end
++            isqrt_en_dec: begin
++              // isqrt always needs several cycles: enter MULTI_CYCLE, stall ID/EX until the unit
++              // signals ex_valid_i and hold off the register file write until then.
++              id_fsm_d      = MULTI_CYCLE;
++              rf_we_raw     = 1'b0;
++              stall_isqrt   = 1'b1;
++            end
+             branch_in_dec: begin
+               // cond branch operation
+               // All branches take two cycles in fixed time execution mode, regardless of branch
+@@ -872,7 +888,7 @@
+         end
+ 
+         MULTI_CYCLE: begin
+-          if(multdiv_en_dec) begin
++          if(multdiv_en_dec | isqrt_en_dec) begin
+             rf_we_raw       = rf_we_dec & ex_valid_i;
+           end
+           if (illegal_insn_dec && XInterface) begin
+@@ -883,6 +899,7 @@
+             id_fsm_d        = FIRST_CYCLE;
+           end else begin
+             stall_multdiv   = multdiv_en_dec;
++            stall_isqrt     = isqrt_en_dec;
+             stall_branch    = branch_in_dec;
+             stall_jump      = jump_in_dec;
+             stall_coproc    = XInterface & illegal_insn_dec;
+@@ -904,14 +921,14 @@
+ 
+   // Stall ID/EX stage for reason that relates to instruction in ID/EX, update assertion below if
+   // modifying this.
+-  assign stall_id = stall_mem | stall_multdiv | stall_jump | stall_branch |
++  assign stall_id = stall_mem | stall_multdiv | stall_isqrt | stall_jump | stall_branch |
+                       stall_alu | (XInterface & stall_coproc);
+ 
+   // Generally illegal instructions have no reason to stall, however they must still stall waiting
+   // for outstanding memory requests so exceptions related to them take priority over the illegal
+   // instruction exception.
+   `ASSERT(IllegalInsnStallMustBeMemStall, illegal_insn_o & stall_id |-> stall_mem &
+-    ~(stall_multdiv | stall_jump | stall_branch | stall_alu))
++    ~(stall_multdiv | stall_isqrt | stall_jump | stall_branch | stall_alu))
+ 
+   assign instr_done = ~stall_id & ~flush_id & instr_executing;
+ 
+@@ -1009,7 +1026,7 @@
+ 
+   // Multicycle enable signals must be unique.
+   `ASSERT(IbexMulticycleEnableUnique,
+-      $onehot0({lsu_req_dec, multdiv_en_dec, branch_in_dec, jump_in_dec, illegal_insn_dec}))
++      $onehot0({lsu_req_dec, multdiv_en_dec, isqrt_en_dec, branch_in_dec, jump_in_dec, illegal_insn_dec}))
+ 
+   // Duplicated instruction flops must match
+   // === as DV environment can produce instructions with Xs in, so must use precise match that
+
+--- a/cve2/rtl/cve2_isqrt.sv
++++ b/cve2/rtl/cve2_isqrt.sv
+@@ -0,0 +1,187 @@
++// Copyright (c) 2026 the isqrt-cve2 authors
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Integer square root unit for the custom isqrt instruction.
++//
++//   rd = floor(sqrt(rs1)),  rs1 unsigned 32 bit, result 0..65535
++//
++// Algorithm: classic digit-by-digit (restoring) square root. Parameter IterPerCycle selects how many
++// result bits are produced per clock cycle: 1 -> 17 cycles per instruction (short path, 109 LUT),
++// 2 -> 9 cycles per instruction (two chained subtractors, about +35 LUT, roughly twice the
++// combinational path). The timing description below is for IterPerCycle = 1; with 2 the "cycle k"
++// steps below handle two iterations each (cycles 0..7), valid_o is in cycle 8 and the next
++// instruction starts in cycle 9.
++// Starting with rem = 0 and root = 0, for each of the 16 bit pairs of the operand (MSB pair first):
++//
++//     rem  = (rem << 2) | next two operand bits
++//     trial = (root << 2) | 1                         // = 4*root + 1
++//     if (rem >= trial) { rem -= trial; root = (root << 1) | 1 }
++//     else              {               root =  root << 1       }
++//
++// After 16 iterations root = floor(sqrt(operand)) and rem = operand - root^2.
++// The loop invariant is rem <= 2*root, so rem needs 17 bits (+2 for the shifted-in pair = 19 bits
++// for the comparison / subtraction).
++//
++// Timing of one instruction (operation starts in the first cycle the instruction is in ID/EX
++// with en_i high, cycle 0):
++//   cycle 0       : first iteration is computed directly from op_a_i (no separate load cycle)
++//   cycles 1..15  : iterations 2..16
++//   cycle 16      : result register is final, valid_o = 1; the ID stage retires the instruction
++//                   and the register file is written at the end of this cycle.
++// => 17 cycles from entering ID/EX to the next instruction entering ID/EX.
++//
++// Control: a 2-state FSM (IDLE/BUSY) plus a 4-bit iteration counter. The result is taken from a
++// register (root_q), so there is no long combinational path from the iteration logic into the
++// register file write port. If en_i drops while BUSY (instruction flushed / abandoned) the unit
++// returns to IDLE and the operation is simply restarted when the instruction is re-executed.
++// No clock gating is needed: the data registers are only enabled while en_i is high.
++
++module cve2_isqrt #(
++  // Result bits computed per clock cycle: 1 (17 cycles/instr) or 2 (9 cycles/instr, two chained
++  // subtractors, longer combinational path). Must divide 16.
++  parameter int unsigned IterPerCycle = 2
++) (
++  input  logic        clk_i,
++  input  logic        rst_ni,
++
++  input  logic        en_i,        // dynamic enable: a valid isqrt instruction is being executed
++  input  logic [31:0] op_a_i,      // rs1 (held stable by the ID stage while the instruction stalls)
++
++  output logic        valid_o,     // result_o is final (high for exactly one cycle per operation)
++  output logic [31:0] result_o     // floor(sqrt(op_a_i)), zero extended
++);
++
++  typedef enum logic [1:0] {
++    ISQRT_IDLE = 2'b01,
++    ISQRT_BUSY = 2'b10
++  } isqrt_state_e;
++
++  localparam int unsigned NumGroups = 16 / IterPerCycle;  // clock cycles of computation
++
++  isqrt_state_e state_q, state_d;
++  logic [3:0]   cnt_q, cnt_d;       // number of iterations still to do after the current one - 1
++  logic         done_q;             // result is final and presented this cycle
++  logic [31:0]  x_q;                // remaining operand bits, next bit pair in x_q[31:30]
++  logic [16:0]  rem_q;              // running remainder (<= 2*root, 17 bits)
++  logic [15:0]  root_q;             // partial / final root
++
++  logic         first_cycle;        // IDLE with en_i: take operands from op_a_i
++  logic [31:0]  x_cur;
++  logic [16:0]  rem_cur;
++  logic [15:0]  root_cur;
++  logic [18:0]  rem_sh;             // (rem << 2) | next two operand bits
++  logic [18:0]  trial;              // 4*root + 1
++  logic [19:0]  diff;               // rem_sh - trial, MSB set when rem_sh < trial
++  logic         ge;
++
++  assign first_cycle = (state_q == ISQRT_IDLE);
++
++  // Operand muxes: in the first cycle the iteration starts from the operand, afterwards from the
++  // registers.
++  assign x_cur    = first_cycle ? op_a_i : x_q;
++  assign rem_cur  = first_cycle ? 17'd0  : rem_q;
++  assign root_cur = first_cycle ? 16'd0  : root_q;
++
++  assign rem_sh = {rem_cur, x_cur[31:30]};
++  assign trial  = {1'b0, root_cur, 2'b01};
++  assign diff   = {1'b0, rem_sh} - {1'b0, trial};
++  assign ge     = ~diff[19];
++
++  // Result of the first bit of this cycle
++  logic [16:0]  rem_1;
++  logic [15:0]  root_1;
++  assign rem_1  = ge ? diff[16:0] : rem_sh[16:0];
++  assign root_1 = {root_cur[14:0], ge};
++
++  // Optional second bit in the same cycle (IterPerCycle == 2): a second subtractor chained
++  // behind the first one
++  logic [18:0]  rem_sh2, trial2;
++  logic [19:0]  diff2;
++  logic         ge2;
++  logic [16:0]  rem_2;
++  logic [15:0]  root_2;
++  assign rem_sh2 = {rem_1, x_cur[29:28]};
++  assign trial2  = {1'b0, root_1, 2'b01};
++  assign diff2   = {1'b0, rem_sh2} - {1'b0, trial2};
++  assign ge2     = ~diff2[19];
++  assign rem_2   = ge2 ? diff2[16:0] : rem_sh2[16:0];
++  assign root_2  = {root_1[14:0], ge2};
++
++  logic [16:0]  rem_nxt;
++  logic [15:0]  root_nxt;
++  logic [31:0]  x_nxt;
++  if (IterPerCycle == 2) begin : g_two
++    assign rem_nxt  = rem_2;
++    assign root_nxt = root_2;
++    assign x_nxt    = {x_cur[27:0], 4'b0000};
++  end else begin : g_one
++    assign rem_nxt  = rem_1;
++    assign root_nxt = root_1;
++    assign x_nxt    = {x_cur[29:0], 2'b00};
++  end
++
++  // FSM / counter
++  always_comb begin
++    state_d = state_q;
++    cnt_d   = cnt_q;
++
++    unique case (state_q)
++      ISQRT_IDLE: begin
++        // done_q is high in the cycle in which the finished result is presented; the instruction
++        // retires in that cycle, so no new operation may start then.
++        if (en_i & ~done_q) begin
++          state_d = ISQRT_BUSY;
++          cnt_d   = 4'(NumGroups - 2);  // groups 2..N-1 use cnt N-2..1, group N uses cnt 0
++        end
++      end
++      ISQRT_BUSY: begin
++        if (!en_i) begin
++          state_d = ISQRT_IDLE;     // abandoned
++        end else if (cnt_q == 4'd0) begin
++          state_d = ISQRT_IDLE;     // last iteration is computed in this cycle
++        end
++        cnt_d = cnt_q - 4'd1;
++      end
++      default: state_d = ISQRT_IDLE;
++    endcase
++  end
++
++  // The last iteration (cnt_q == 0 in BUSY) is registered into root_q; the result is presented in
++  // the following cycle, in which the unit is back in IDLE but done_q is set.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      state_q <= ISQRT_IDLE;
++      cnt_q   <= 4'd0;
++      done_q  <= 1'b0;
++    end else begin
++      state_q <= state_d;
++      cnt_q   <= cnt_d;
++      // done_q is set after the last iteration and cleared one cycle later, or when abandoned
++      done_q  <= en_i & (state_q == ISQRT_BUSY) & (cnt_q == 4'd0);
++    end
++  end
++
++  // Datapath registers: only updated while an operation is running
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      x_q    <= '0;
++      rem_q  <= '0;
++      root_q <= '0;
++    end else if (en_i & ~done_q) begin
++      x_q    <= x_nxt;
++      rem_q  <= rem_nxt;
++      root_q <= root_nxt;
++    end
++  end
++
++  assign valid_o  = done_q & en_i;
++  assign result_o = {16'b0, root_q};
++
++  // rem_sh[18:17] are always zero by the invariant rem <= 2*root, they are only needed for the
++  // comparison.
++  logic unused_rem_hi;
++  assign unused_rem_hi = ^{diff[19:17], rem_sh[18:17], diff2[19:17], rem_sh2[18:17], rem_2, root_2,
++                           rem_1, root_1, x_nxt, ge2};
++
++endmodule
+
+--- a/cve2/rtl/cve2_pkg.sv	2026-12-11 13:54:38.049721907 +0100
++++ b/cve2/rtl/cve2_pkg.sv	2026-12-11 13:54:38.054108723 +0100
+@@ -52,6 +52,7 @@
+ 
+   typedef enum logic [6:0] {
+     OPCODE_LOAD     = 7'h03,
++    OPCODE_CUSTOM0  = 7'h0b,   // custom-0: isqrt
+     OPCODE_MISC_MEM = 7'h0f,
+     OPCODE_OP_IMM   = 7'h13,
+     OPCODE_AUIPC    = 7'h17,
+
+--- a/cve2/rtl/cve2_tracer.sv	2026-12-11 13:54:38.050202539 +0100
++++ b/cve2/rtl/cve2_tracer.sv	2026-12-11 13:54:38.054532788 +0100
+@@ -895,6 +895,7 @@
+         INSN_CSRRSI:     decode_csr_insn("csrrsi");
+         INSN_CSRRCI:     decode_csr_insn("csrrci");
+         // SYSTEM (others)
++        INSN_ISQRT:      decode_r1_insn("isqrt");
+         INSN_ECALL:      decode_mnemonic("ecall");
+         INSN_EBREAK:     decode_mnemonic("ebreak");
+         INSN_MRET:       decode_mnemonic("mret");
+
+--- a/cve2/rtl/cve2_tracer_pkg.sv	2026-12-11 13:54:38.050287181 +0100
++++ b/cve2/rtl/cve2_tracer_pkg.sv	2026-12-11 13:54:38.054613009 +0100
+@@ -82,6 +82,8 @@
+   // instr[24:20] are effectively used. Whenever instr[26] is set, sroi/rori is instead decoded as
+   // fsri.
+   parameter logic [31:0] INSN_RORI = { 5'b01100  , 1'b0, 11'h?, 3'b101, 5'h?, {OPCODE_OP_IMM} };
++  // custom-0: isqrt rd, rs1
++  parameter logic [31:0] INSN_ISQRT = { 12'b0, 5'h?, 3'b000, 5'h?, {OPCODE_CUSTOM0} };
+   parameter logic [31:0] INSN_CLZ  = { 12'b011000000000, 5'h?,  3'b001, 5'h?, {OPCODE_OP_IMM} };
+   parameter logic [31:0] INSN_CTZ  = { 12'b011000000001, 5'h?,  3'b001, 5'h?, {OPCODE_OP_IMM} };
+   parameter logic [31:0] INSN_CPOP = { 12'b011000000010, 5'h?,  3'b001, 5'h?, {OPCODE_OP_IMM} };
