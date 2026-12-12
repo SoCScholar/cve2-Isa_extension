@@ -1314,12 +1314,15 @@ module cve2_alu #(
   end
 
   ///////////////////////////
-  // rsqrt (custom) //
+  // satclamp (custom) //
   ///////////////////////////
   logic [31:0] ext_result;
 
-  cve2_rsqrt u_rsqrt (
+  cve2_satclamp u_satclamp (
     .a_i      (operand_a_i),
+    .b_i      (operand_b_i),
+    .sum_i    (adder_result),
+    .op_i     (operator_i == ALU_RELU ? 2'd0 : operator_i == ALU_SAT8 ? 2'd1 : operator_i == ALU_USAT8 ? 2'd2 : 2'd3),
     .result_o (ext_result)
   );
 
@@ -1401,7 +1404,7 @@ module cve2_alu #(
       ALU_CLMUL, ALU_CLMULR,
       ALU_CLMULH: result_o = clmul_result;
 
-      ALU_RSQRT: result_o = ext_result;
+      ALU_RELU, ALU_SAT8, ALU_USAT8, ALU_SADD: result_o = ext_result;
 
       default: ;
     endcase
