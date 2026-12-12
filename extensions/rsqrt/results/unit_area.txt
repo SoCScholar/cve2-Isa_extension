@@ -1,0 +1,7 @@
+        2   CARRY4
+       38   LUT2
+       44   LUT3
+       37   LUT4
+       42   LUT5
+       41   LUT6
+        4   MUXF7

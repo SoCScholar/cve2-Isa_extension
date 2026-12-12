@@ -1,0 +1,12 @@
+hw_rsqrt: tests of the custom rsqrt instruction
+  directed values done
+  4096 cell boundaries done
+  4000 random operations done
+  1024 register combinations done
+  32770 illegal encodings trap correctly
+  hazard tests done
+  Newton-Raphson on 400 values: worst deviation after 1 step 2^32/21874, after 2 steps 2^32/37092 (estimate alone: 2^32/99 allowed)
+  rsqrt latency (dependent chain): 1.01 cycles per instruction
+  PERF rsqrt of 256 values (loop included): software model 10784 cycles (42 per value), instruction 2058 cycles (8 per value), speed-up 5.24x
+  PERF same with one Newton-Raphson step: software 20138 cycles (78 per value), instruction 11273 cycles (44 per value), speed-up 1.78x
+hw_rsqrt: PASSED

@@ -1,0 +1,109 @@
+diff -ruN a/cve2/rtl/cve2_alu.sv b/cve2/rtl/cve2_alu.sv
+--- a/cve2/rtl/cve2_alu.sv	2026-12-11 20:14:04.296744159 +0100
++++ b/cve2/rtl/cve2_alu.sv	2026-12-11 20:14:04.299100778 +0100
+@@ -1313,6 +1313,16 @@
+     assign imd_val_we_o        = '{default: '0};
+   end
+ 
++  ///////////////////////////
++  // rsqrt (custom) //
++  ///////////////////////////
++  logic [31:0] ext_result;
++
++  cve2_rsqrt u_rsqrt (
++    .a_i      (operand_a_i),
++    .result_o (ext_result)
++  );
++
+   ////////////////
+   // Result mux //
+   ////////////////
+@@ -1391,6 +1401,8 @@
+       ALU_CLMUL, ALU_CLMULR,
+       ALU_CLMULH: result_o = clmul_result;
+ 
++      ALU_RSQRT: result_o = ext_result;
++
+       default: ;
+     endcase
+   end
+diff -ruN a/cve2/rtl/cve2_decoder.sv b/cve2/rtl/cve2_decoder.sv
+--- a/cve2/rtl/cve2_decoder.sv	2026-12-11 20:14:04.296876303 +0100
++++ b/cve2/rtl/cve2_decoder.sv	2026-12-11 20:14:04.299124143 +0100
+@@ -449,6 +449,13 @@
+         endcase
+       end
+ 
++      OPCODE_CUSTOM0: begin  // rsqrt: single-cycle, executes in the ALU
++        rf_ren_a_o   = 1'b1;
++        rf_ren_b_o   = 1'b0;
++        rf_we        = 1'b1;
++        illegal_insn = ~((({instr[31:25], instr[14:12]} == {7'd0, 3'd1}) && (instr[24:20] == 5'b0)));
++      end
++
+       OPCODE_OP: begin  // Register-Register ALU operation
+         rf_ren_a_o      = 1'b1;
+         rf_ren_b_o      = 1'b1;
+@@ -930,6 +937,15 @@
+           default: ;
+         endcase
+       end
++
++      OPCODE_CUSTOM0: begin  // rsqrt
++        alu_op_a_mux_sel_o = OP_A_REG_A;
++        alu_op_b_mux_sel_o = OP_B_REG_B;
++        unique case ({instr_alu[31:25], instr_alu[14:12]})
++          {7'd0, 3'd1}: alu_operator_o = ALU_RSQRT;
++          default: ;
++        endcase
++      end
+ 
+       OPCODE_OP: begin  // Register-Register ALU operation
+         alu_op_a_mux_sel_o = OP_A_REG_A;
+diff -ruN a/cve2/rtl/cve2_pkg.sv b/cve2/rtl/cve2_pkg.sv
+--- a/cve2/rtl/cve2_pkg.sv	2026-12-11 20:14:04.297235559 +0100
++++ b/cve2/rtl/cve2_pkg.sv	2026-12-11 20:14:04.299260522 +0100
+@@ -61,7 +61,8 @@
+     OPCODE_BRANCH   = 7'h63,
+     OPCODE_JALR     = 7'h67,
+     OPCODE_JAL      = 7'h6f,
+-    OPCODE_SYSTEM   = 7'h73
++    OPCODE_SYSTEM   = 7'h73,
++    OPCODE_CUSTOM0  = 7'h0b   // custom opcode: rsqrt
+   } opcode_e;
+ 
+ 
+@@ -175,7 +176,10 @@
+     ALU_CRC32_H,
+     ALU_CRC32C_H,
+     ALU_CRC32_W,
+-    ALU_CRC32C_W
++    ALU_CRC32C_W,
++
++    // rsqrt (custom)
++    ALU_RSQRT
+   } alu_op_e;
+ 
+   typedef enum logic [1:0] {
+diff -ruN a/cve2/rtl/cve2_tracer.sv b/cve2/rtl/cve2_tracer.sv
+--- a/cve2/rtl/cve2_tracer.sv	2026-12-11 20:14:04.297113698 +0100
++++ b/cve2/rtl/cve2_tracer.sv	2026-12-11 20:14:04.298976543 +0100
+@@ -877,6 +877,7 @@
+         INSN_SRLI:       decode_i_shift_insn("srli");
+         INSN_SRAI:       decode_i_shift_insn("srai");
+         // OP
++        INSN_RSQRT:        decode_r1_insn("rsqrt");
+         INSN_ADD:        decode_r_insn("add");
+         INSN_SUB:        decode_r_insn("sub");
+         INSN_SLL:        decode_r_insn("sll");
+diff -ruN a/cve2/rtl/cve2_tracer_pkg.sv b/cve2/rtl/cve2_tracer_pkg.sv
+--- a/cve2/rtl/cve2_tracer_pkg.sv	2026-12-11 20:14:04.297208191 +0100
++++ b/cve2/rtl/cve2_tracer_pkg.sv	2026-12-11 20:14:04.299187558 +0100
+@@ -37,6 +37,7 @@
+   parameter logic [31:0] INSN_SRAI    = { 7'b0100000, 10'h?, 3'b101, 5'h?, {OPCODE_OP_IMM} };
+ 
+   // OP
++  parameter logic [31:0] INSN_RSQRT = { 7'd0, 5'h?, 5'h?, 3'd1, 5'h?, {OPCODE_CUSTOM0} };
+   parameter logic [31:0] INSN_ADD     = { 7'b0000000, 10'h?, 3'b000, 5'h?, {OPCODE_OP} };
+   parameter logic [31:0] INSN_SUB     = { 7'b0100000, 10'h?, 3'b000, 5'h?, {OPCODE_OP} };
+   parameter logic [31:0] INSN_SLL     = { 7'b0000000, 10'h?, 3'b001, 5'h?, {OPCODE_OP} };

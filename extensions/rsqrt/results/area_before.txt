@@ -1,0 +1,16 @@
+=== fpga_top ===
+        1   BUFG
+       71   CARRY4
+        1   DSP48E1
+     1888   FDCE
+       11   FDPE
+        2   IBUF
+      282   LUT2
+      581   LUT3
+      722   LUT4
+     1511   LUT5
+      721   LUT6
+       22   MUXF7
+        7   MUXF8
+        4   OBUF
+        2   RAMB36E1

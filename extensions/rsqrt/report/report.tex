@@ -1,0 +1,224 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[a4paper,margin=2.0cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,graphicx,booktabs,enumitem,xcolor,hyperref,float,amssymb}
+\usepackage[font=small,labelfont=bf]{caption}
+\setlist{nosep,leftmargin=1.4em}
+\setlength{\parskip}{4pt}\setlength{\parindent}{0pt}
+\hypersetup{colorlinks=true,urlcolor=blue,linkcolor=black}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\sloppy\emergencystretch=4em
+\begin{document}
+\begin{center}
+{\Large\bfseries rsqrt: reciprocal square-root estimate instruction for the CVE2 RISC-V core}\\[2pt]
+{\small Technical report: design, verification and FPGA cost}
+\end{center}
+
+\section{The problem}
+
+Normalisation needs \code{1/sqrt(v)} for a variance or a norm, and the quantity is an integer on an integer-only core without floating point. Doing it exactly means an integer square root (about 150 cycles, see the first project) plus a division. A faster software route finds the leading one, normalises the number, looks up a table and shifts: about \textbf{42 cycles per value} measured here, mostly spent on the leading-one search and the normalisation.
+
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_timeline}\caption{42 cycles of a software rsqrt (first 40 drawn) versus one rsqrt instruction.}\end{figure}
+
+\section{The idea}
+
+Write \code{x = t * 2\^{}(2e)} with \code{t} in [1, 4). Then \code{1/sqrt(x) = t\^{}(-1/2) * 2\^{}(-e)}. The power of two is a shift. The factor \code{t\^{}(-1/2)} is a smooth function of \code{t} in a limited range, so a small table gives it with a few bits of precision. The hardware therefore needs a leading-one detector, a shifter, a 128-entry table and another shifter, and all of that is combinational logic, so the answer is ready in the cycle of the instruction.
+
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_rsqrt_math}\caption{Left: the table (red) follows t\^{}(-1/2) with one value per cell. Right: relative error of the instruction over the whole 32-bit range (max 0.425 \% at x = 2).}\end{figure}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_encoding}\caption{Encoding of rsqrt (R-type, custom-0, funct3 = 001, rs2 field = 0).}\end{figure}
+
+\section{Where it sits in the CPU}
+
+CVE2 is a two-stage pipeline: the \textbf{IF} stage fetches and expands compressed instructions, the \textbf{ID/EX} stage decodes, reads the register file, executes and writes the result back. Simple integer instructions finish in exactly one cycle of ID/EX: the decoder chooses an ALU operator, the ALU computes while the operands are read, and the result multiplexer sends the answer to the register-file write port at the end of the same cycle. The new unit is built into that path, not next to it.
+
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_cpu}\caption{The rsqrt unit sits inside the ALU. Only the decoder, the ALU result multiplexer and the tracer (simulation) are touched; the register file, the load/store unit, the multiplier/divider and the ID controller are unchanged.}\end{figure}
+
+What was changed in the RTL (\code{scripts/rsqrt\_\allowbreak{}rtl.patch} lists every line against upstream CVE2 commit 48e6c27):
+
+
+\begin{itemize}
+\item \code{cve2\_\allowbreak{}pkg.sv}: new opcode value and one entry (\code{ALU\_\allowbreak{}RSQRT}) in \code{alu\_\allowbreak{}op\_\allowbreak{}e} (the enum is 7 bits wide and used 65 of 128 values, so no width change is needed);
+\item \code{cve2\_\allowbreak{}decoder.sv}: legality check (which encodings are valid, which must still trap) and the mapping encoding $\rightarrow$ ALU operator, including \code{rf\_\allowbreak{}ren\_\allowbreak{}a/b} so the load-use hazard logic knows which source registers are really read;
+\item \code{cve2\_\allowbreak{}alu.sv}: instance of \code{cve2\_\allowbreak{}rsqrt} and one extra case in the result multiplexer;
+\item \code{cve2\_\allowbreak{}tracer*.sv}: mnemonics for the instruction trace (simulation only, not synthesised).
+\end{itemize}
+
+Not changed: the register file (still two read ports and one write port), the ID controller (no stall, no new state), \code{cve2\_\allowbreak{}core}, \code{cve2\_\allowbreak{}ex\_\allowbreak{}block}, the load/store unit, the CSRs, and the core configuration of the Verilator testbench in \code{tb/} (\code{tb/} is byte-identical to the original).
+
+
+\section{How it computes}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_rsqrt_worked}\caption{A complete example, step by step.}\end{figure}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_rsqrt_datapath}\caption{Block diagram of \code{cve2\_\allowbreak{}rsqrt.sv}.}\end{figure}
+
+Step by step, for a 32-bit input \code{x}:
+
+
+\begin{itemize}
+\item \textbf{Leading one}: \code{n} = index of the highest set bit (0..31). If \code{x = 0} the result is forced to 0xFFFFFFFF (the closest value to infinity that fits).
+\item \textbf{Octave and parity}: \code{x = t * 2\^{}(2e)} with \code{e = n \textgreater{}\textgreater{} 1}. If \code{n} is even \code{t} is in [1, 2), if \code{n} is odd \code{t} is in [2, 4). Parity \code{p = n[0]} tells which one.
+\item \textbf{Normalise}: shift \code{x} left by \code{31 - n} so the leading one is bit 31. The six bits just below it, \code{f}, say in which of 64 equal cells of the interval \code{t} lies.
+\item \textbf{Table}: address \code{\{p, f\}} (7 bits, 128 entries) gives \code{T = round(1024 / sqrt(t\_\allowbreak{}mid))}, with \code{t\_\allowbreak{}mid} the middle of the cell. All entries are between 512 and 1021, so 10 bits.
+\item \textbf{Scale}: result = \code{T \textless{}\textless{} (22 - e)}. Here 2\^{}32 * t\^{}(-1/2) * 2\^{}(-e) = (1024 t\^{}(-1/2)) * 2\^{}(22-e).
+\end{itemize}
+
+The table is generated by a Python script (\code{scripts/gen\_\allowbreak{}table.py}) and pasted into the RTL and into the C model. The unit test does not trust it: it recomputes every entry with \code{\$sqrt}. The first entries are: 1020, 1012, 1005, 997, 990, 983, 976, 969, ... (cell width is 1/64 of t for even n, 2/64 for odd n).
+
+
+\section{Design decisions}
+
+\subsection{Decision: output format - a 0.32 fixed-point value of 2\^{}32/sqrt(x)}
+
+The core has no floating point, so the answer must be an integer. Returning \code{2\^{}32/sqrt(x)} means the result occupies the whole register (for small x it is near 2\^{}32), keeps full resolution for large inputs (x near 2\^{}32 gives about 65536), and is a plain unsigned number that can be multiplied with \code{mulhu} to scale another value: \code{a / sqrt(x) = mulhu(a, rsqrt(x))}. The result for \code{x = 1} is 0xFF000000 instead of 2\^{}32 because 2\^{}32 does not fit into 32 bits; for \code{x = 0} the result is 0xFFFFFFFF.
+
+
+\subsection{Decision: table size, entry width and where to sample}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_rsqrt_tradeoff}\caption{Accuracy of other table choices (computed with the Python model of the same algorithm, not by synthesis).}\end{figure}
+
+\begin{center}\small\begin{tabular}{p{4.2cm}p{3.8cm}p{4.2cm}p{3.0cm}}\toprule
+\textbf{Entries} & \textbf{10-bit entries: max error} & \textbf{8-bit entries: max error} & \textbf{table address bits} \\\midrule
+32 & 1.562 \% & 1.668 \% & 5 \\
+64 & 0.839 \% & 0.979 \% & 6 \\
+\textbf{128 (chosen)} & \textbf{0.425 \%} & 0.628 \% & 7 \\
+256 & 0.244 \% & 0.472 \% & 8 \\\bottomrule\end{tabular}\end{center}
+
+128 entries of 10 bits was chosen as the smallest table that gets below 0.5 \% (7.9 bits), enough for 8-bit quantised data and enough as a starting value for one refinement step. The table address is 7 bits, which fits one 6-input LUT plus a multiplexer per output bit (a 128 x 1 ROM is 2 LUT6 and a MUXF7). 256 entries would double the table and the 8-bit entries are clearly worse. Taking the value at the \textbf{middle} of each cell instead of its edge cuts the maximum error from 0.789 \% to 0.425 \%, because the error becomes symmetric around zero, at no cost.
+
+
+\subsection{Decision: separate tables for even and odd exponent (parity bit)}
+
+Square roots need an even power of two: for odd \code{n} the factor 2\^{}(n/2) is not an integer power of two. The trick is to treat the number as \code{t * 2\^{}(2e)} with \code{t} in [1,4) instead of [1,2), and the parity bit chooses between the interval [1,2) for even \code{n} and [2,4) for odd \code{n}. The two halves have different slopes, so they get separate cells. The alternative, multiplying odd octaves by sqrt(2) afterwards, would need an extra multiplier.
+
+
+\subsection{Decision: estimate only; refinement is software}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_rsqrt_nr}\caption{Correct bits of the estimate and after Newton-Raphson steps done in software with integer arithmetic (the second step is limited by fixed-point truncation).}\end{figure}
+
+One Newton-Raphson step \code{y' = y (3 - x y\^{}2) / 2} roughly doubles the number of correct bits (7.9 $\rightarrow$ about 15.2 bits in the worst case, since the relative error e becomes about 1.5 e\^{}2 = 2.7e-5; 400 random inputs measured 15.4 bits, which is a sample maximum, not a bound), but needs three multiplications. A hardware version would use the 32x32 multiplier over several cycles, and then the instruction would stall the pipeline and need extra state, against the goal of fewer cycles. Because 7.9 bits are already enough for 8-bit quantised data, and the step needs only a few \code{mul}/\code{mulhu} instructions, the refinement is optional software: \code{rsqrt\_\allowbreak{}nr()} in \code{sw/lib/rsqrt.h}. Measured: estimate + 1 step = 44.0 cycles per value versus 78.7 cycles for the pure software route (1.8x); estimate alone = 8.0 versus 42.1 (5.2x).
+
+
+\subsection{Decision: unary instruction, rs2 must be 0, x = 0 returns all ones}
+
+Only \code{rs1} is read; the \code{rs2} field must be 0 so that the unused bits are not a hidden operand. For \code{x = 0} the mathematical answer is infinity. All ones is the usual saturating stand-in and it is what the next \code{mulhu} produces a sensible (large) result from. The alternative, 0, would silently turn infinity into a tiny number.
+
+
+\subsection{Decision: no iteration, no division, no multiplier in the unit}
+
+The unit contains no adder and no multiplier: only a priority encoder, two shifters and a ROM. That keeps it from interfering with the ALU adder or the DSP of the multiplier, keeps the area small (the whole design grows by 337 LUT, no DSP, no flip-flop), and allows a one-cycle result. The cost is accuracy (0.425 \%).
+
+
+\subsection{Decision: use a custom opcode, keep every other encoding illegal}
+
+The base ISA reserves the four \code{custom-*} opcodes for vendor extensions, so the instruction can never collide with a standard extension that a compiler or toolchain assumes. Funct3 = 001 in custom-0 selects \code{rsqrt}; funct3 = 000 stays free for the \code{isqrt} instruction of the first project, so both can live in the same core. The decoder accepts only the exact bit patterns of the new instructions. Legal: \code{funct7 = 0}, \code{funct3 = 1}, \code{rs2 = 0}, \code{opcode = 0001011}, any \code{rs1}, \code{rd}. Not legal: any other combination in custom-0 (including funct3 = 0 in this project) and the same patterns in the other custom opcodes. Everything else in the same opcode keeps raising an illegal-instruction exception: \code{mcause = 2}, \code{mepc} = address of the instruction, \code{mtval} = the instruction word, and \code{rd} is not written. This matters for software that probes for an extension by executing an instruction and catching the trap, and it keeps unused encodings free for later growth. The combined map of all projects is at the end of this document so that the three extensions can later be merged into one core without conflicts.
+
+
+\subsection{Decision: one clock cycle, no stall logic}
+
+The task for the first project (\code{isqrt}) was solved with an iterative multi-cycle unit because a square root does not fit into one clock period. For the instructions in this project the opposite choice was made, because the goal is the smallest possible cycle count: the unit is purely combinational and its result is selected by the ALU result multiplexer. That gives a latency of one cycle, the same as \code{add}, and means that no handshake, busy flag, counter, or stall of the ID controller is needed: the instruction cannot be interrupted half-way, it cannot leave a half-written state, and \code{minstret} and exceptions behave exactly as for any ALU instruction. A table-based unit has no data-dependent timing, so latency does not vary with the operand (the first project's iterative unit also has a fixed latency).
+
+
+The price of a one-cycle result is the length of the combinational path. A longer path can lower the maximum clock frequency of the whole core, because the clock must fit the slowest path. This was \textbf{not measured} (no Vivado/timing tool was available), see 'Status and limits'. If timing is a problem, the standard remedy is to split the unit and register the result, which would make it a 2-cycle instruction using the same stall mechanism that \code{div} and \code{isqrt} use.
+
+
+\subsection{Decision: put the unit inside the ALU, not behind a new interface}
+
+\begin{center}\small\begin{tabular}{p{4.0cm}p{8.0cm}p{3.4cm}}\toprule
+\textbf{Option} & \textbf{Good} & \textbf{Bad} \\\midrule
+CV-X-IF coprocessor interface & designed for this & forbidden by the task; adds handshake latency and a new interface \\
+Separate unit with its own result path (like the multiplier) & independent & needs a new input in the writeback mux and ready/valid control \\
+\textbf{Inside the ALU result multiplexer (chosen)} & no new control, no new write port, same timing model as \code{add} & path length adds to the ALU path \\\bottomrule\end{tabular}\end{center}
+
+The ALU already receives the two source operands and already has a path to the register-file write port. Adding one more case to its result multiplexer is the smallest possible change; the decoder only has to say which operator to use.
+
+
+\section{Evidence}
+
+\subsection{Verification}
+
+\begin{center}\small\begin{tabular}{p{4.0cm}p{8.0cm}p{3.4cm}}\toprule
+\textbf{Test} & \textbf{What it does} & \textbf{Size} \\\midrule
+Unit test (\code{unit\_\allowbreak{}tb/tb\_\allowbreak{}rsqrt\_\allowbreak{}unit.sv}) & \textbf{every} input below 2\^{}24 (16.8 M), every cell boundary of every octave +-2, powers of two and neighbours, 4 million random inputs of all magnitudes; reference recomputes the table with \code{\$sqrt} and normalises with a different method; also checks the relative error against \code{2\^{}32/sqrt(x)} on every input & 20 787 550 checks, 0 errors, worst error 0.425002 \% at x = 2 \\
+Cell boundaries (\code{sw/hw\_\allowbreak{}rsqrt.c}) & first and last integer of each of the 64 cells in each of the 32 octaves (the function is monotone inside a cell, so the ends cover it) & 4096 values \\
+Bit-exact vs C model & model uses the same table in C; also x = 0, 1, powers of two & about 4300 values \\
+Accuracy & square-root-free check \code{|x*y\^{}2/2\^{}32 - 2\^{}32| \textless{}= 2\^{}32/99} (error \textless{}= 0.5 \%), computed with 64-bit partial products so that nothing overflows & every value above \\
+Newton-Raphson & estimate + 1 step deviation below 2\^{}32/8000 on 400 random inputs (sample maximum 2\^{}32/21874) & 400 values \\
+Register matrix & every rd x rs1 from RAM, rd = rs1, rd = x0 & 1024 (all) \\
+Illegal encodings & all funct7 x funct3 in custom-0 except the legal one, rs2 != 0, other custom opcodes; trap checks as in the other projects & 1030 (make test), 32 770 (make full) \\
+Hazards & result to addi, srli $\rightarrow$ rsqrt chain, lw $\rightarrow$ rsqrt, rsqrt $\rightarrow$ sw, divu/mul $\rightarrow$ rsqrt, rsqrt $\rightarrow$ mul & 40 rounds x 7 patterns \\
+Performance kernels & 256 values, software model vs instruction, with and without one Newton step & 4 kernels \\\bottomrule\end{tabular}\end{center}
+
+\code{make test}, \code{make full} and the unit test pass.
+
+
+\subsection{Performance}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_perf}\caption{Measured cycles per value for 256 values (mcycle, loop overhead included).}\end{figure}
+
+\begin{center}\small\begin{tabular}{p{4.2cm}p{3.8cm}p{4.2cm}p{3.0cm}}\toprule
+\textbf{} & \textbf{Software model (same algorithm)} & \textbf{rsqrt} & \textbf{Factor} \\\midrule
+instruction latency (dependent chain) & about 45 cycles per call & 1 cycle (measured 1.01) & about 45x \\
+256 values, loop included & 10 784 cycles (42.1 per value) & 2058 cycles (8.0 per value) & 5.24x \\
+with one Newton-Raphson step & 20 138 cycles (78.7 per value) & 11 274 cycles (44.0 per value) & 1.79x \\\bottomrule\end{tabular}\end{center}
+
+\subsection{FPGA cost (Yosys, Xilinx 7-series mapping, same firmware and top level)}
+
+\begin{center}\small\begin{tabular}{lrrrrr}\toprule
+\textbf{} & \textbf{LUT} & \textbf{FF} & \textbf{CARRY4} & \textbf{DSP48E1} & \textbf{BRAM36} \\\midrule
+original core & 3817 & 1899 & 71 & 1 & 2 \\
+with rsqrt & 4154 & 1899 & 73 & 1 & 2 \\
+difference & +337 & +0 & +2 & +0 & +0 \\\bottomrule\end{tabular}\end{center}
+
+The unit alone: 202 LUT (+4 MUXF7), 2 CARRY4, no flip-flops, no DSP. The whole-design difference (+337 LUT, +8.8 \%) is larger than the unit because the synthesis tool also duplicates operand logic for the long priority-encoder / shifter path. Timing and power were not measured.
+
+
+\section{Status and limits}
+
+\begin{itemize}
+\item Verified in simulation (Verilator, the Verilator testbench in \code{tb/}). Not run on a board.
+\item Area is a Yosys estimate; timing and power were not measured. This unit has the longest combinational path of the three projects (leading-one detector, shifter, ROM, shifter): check \code{fpga\_\allowbreak{}vivado.tcl} results at the 125 MHz target. If it fails, the unit can be pipelined into a 2-cycle instruction.
+\item The result is an approximation (0.425 \% max). It is not a drop-in replacement for an exactly rounded \code{1/sqrt}.
+\item Interrupts and debug are not driven by the Verilator testbench in \code{tb/}; the instruction is single-cycle without extra state.
+\item No compiler support: use the wrapper in \code{sw/lib/rsqrt.h}.
+\end{itemize}
+
+\section{Reproduce everything}
+
+\begin{quote}\footnotesize\begin{verbatim}
+make test                          # core tests (software run + instruction tests)
+make full                          # exhaustive register / encoding sweep
+sh scripts/run_unit_tb.sh          # stand-alone unit test
+sh scripts/rsqrt_unit_yosys.sh       # area of the unit alone
+sh scripts/make_baseline.sh        # build/baseline = original core
+sh scripts/build_demo.sh           # fpga/demo_hw.hex, fpga/demo_sw.hex
+# area before / after (Yosys):
+sh scripts/fpga_yosys.sh build/baseline $PWD/fpga/demo_sw.hex build/syn/before
+sh scripts/fpga_yosys.sh . $PWD/fpga/demo_hw.hex build/syn/after
+# timing / power (Vivado, not run here):
+vivado -mode batch -source scripts/fpga_vivado.tcl -tclargs after . fpga/demo_hw.hex
+\end{verbatim}\end{quote}
+
+Tools used: Verilator 5.020, riscv64-unknown-elf-gcc (rv32imc\_zicsr\_zifencei), Yosys with the slang front end (\code{pip install yowasp-yosys}). Vivado was not available, so \code{scripts/fpga\_\allowbreak{}vivado.tcl} was written but not executed.
+
+
+\section{Encoding map (all projects)}
+
+The three extension projects and the first project (\code{isqrt}) use disjoint encodings so they can be merged into one core.
+
+
+\begin{center}\small\begin{tabular}{p{4.2cm}p{3.8cm}p{4.2cm}p{3.0cm}}\toprule
+\textbf{opcode} & \textbf{funct3} & \textbf{instruction} & \textbf{project} \\\midrule
+custom-0 (0x0b) & 000 & \code{isqrt rd, rs1} & isqrt (first project) \\
+custom-0 (0x0b) & 001 & \code{rsqrt rd, rs1} & rsqrt \\
+custom-1 (0x2b) & 000 & \code{dot4 rd, rs1, rs2} & dot4 \\
+custom-1 (0x2b) & 001 & \code{dot4u rd, rs1, rs2} & dot4 \\
+custom-1 (0x2b) & 010 & \code{relu rd, rs1} & satclamp \\
+custom-1 (0x2b) & 011 & \code{sat8 rd, rs1} & satclamp \\
+custom-1 (0x2b) & 100 & \code{usat8 rd, rs1} & satclamp \\
+custom-1 (0x2b) & 101 & \code{sadd rd, rs1, rs2} & satclamp \\\bottomrule\end{tabular}\end{center}
+\end{document}

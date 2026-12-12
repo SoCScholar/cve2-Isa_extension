@@ -1,0 +1,4 @@
+exhaustive part done: 16777216 checks
+checks: 20787550, errors: 0, worst relative error 0.425002 % at x=2
+RSQRT UNIT TEST PASSED
+- unit_tb/tb_rsqrt_unit.sv:70: Verilog $finish
