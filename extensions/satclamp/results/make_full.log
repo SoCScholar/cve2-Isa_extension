@@ -1,0 +1,10 @@
+hw_satclamp: tests of relu / sat8 / usat8 / sadd
+  boundary values done
+  12000 random operations done
+  35840 register combinations done
+  32745 illegal encodings trap correctly
+  hazard tests done
+  sat8 latency (dependent chain): 1.01 cycles per instruction
+  PERF relu+clamp to uint8, 512 values: plain C 7439 cycles (14.52 per value), usat8 5131 cycles (10.02 per value), speed-up 1.44x
+  PERF saturating sum of 512 values: plain C (64 bit compare) 11781 cycles (23.00 per add), sadd 3595 cycles (7.02 per add), speed-up 3.27x
+hw_satclamp: PASSED

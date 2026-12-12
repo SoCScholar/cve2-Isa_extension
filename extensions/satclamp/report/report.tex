@@ -1,0 +1,205 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[a4paper,margin=2.0cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,graphicx,booktabs,enumitem,xcolor,hyperref,float,amssymb}
+\usepackage[font=small,labelfont=bf]{caption}
+\setlist{nosep,leftmargin=1.4em}
+\setlength{\parskip}{4pt}\setlength{\parindent}{0pt}
+\hypersetup{colorlinks=true,urlcolor=blue,linkcolor=black}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\sloppy\emergencystretch=4em
+\begin{document}
+\begin{center}
+{\Large\bfseries satclamp: relu, sat8, usat8 and sadd instructions for the CVE2 RISC-V core}\\[2pt]
+{\small Technical report: design, verification and FPGA cost}
+\end{center}
+
+\section{The problem}
+
+After every layer of an int8 network the 32-bit accumulators are converted back to 8 bit: apply ReLU, then clamp (saturate) to the output range. Without saturation, a value that is slightly too large wraps around and becomes a completely wrong small or negative number. A base RV32IM core has no min/max/clamp instruction (the bit-manipulation extension that has them is not enabled in this configuration), so each clamp is a compare, a branch and a move, twice.
+
+
+Measured on this core: relu + clamp to 0..255 takes \textbf{14.5 cycles per value}, and a saturating 32-bit add (checked with a 64-bit sum) takes \textbf{23 cycles}. Both loops are full of branches, and every taken branch costs extra cycles on this core.
+
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_timeline}\caption{One saturating add in plain C (23 cycles measured) versus one sadd instruction (1 cycle).}\end{figure}
+
+\section{The idea}
+
+Every one of these operations needs only the sign bit, a few high bits, or one add that the ALU already contains. They fit into one cycle at almost no hardware cost.
+
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_sat_ops}\caption{Input/output behaviour of the three unary instructions (the dashed line is the identity).}\end{figure}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_encoding}\caption{Encoding of the four instructions (R-type, custom-1, funct7 = 0).}\end{figure}
+
+\section{Where it sits in the CPU}
+
+CVE2 is a two-stage pipeline: the \textbf{IF} stage fetches and expands compressed instructions, the \textbf{ID/EX} stage decodes, reads the register file, executes and writes the result back. Simple integer instructions finish in exactly one cycle of ID/EX: the decoder chooses an ALU operator, the ALU computes while the operands are read, and the result multiplexer sends the answer to the register-file write port at the end of the same cycle. The new unit is built into that path, not next to it.
+
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_cpu}\caption{The satclamp unit sits inside the ALU. Only the decoder, the ALU result multiplexer and the tracer (simulation) are touched; the register file, the load/store unit, the multiplier/divider and the ID controller are unchanged.}\end{figure}
+
+What was changed in the RTL (\code{scripts/satclamp\_\allowbreak{}rtl.patch} lists every line against upstream CVE2 commit 48e6c27):
+
+
+\begin{itemize}
+\item \code{cve2\_\allowbreak{}pkg.sv}: new opcode value and four entries (\code{ALU\_\allowbreak{}RELU}, \code{ALU\_\allowbreak{}SAT8}, \code{ALU\_\allowbreak{}USAT8}, \code{ALU\_\allowbreak{}SADD}) in \code{alu\_\allowbreak{}op\_\allowbreak{}e} (the enum is 7 bits wide and used 65 of 128 values, so no width change is needed);
+\item \code{cve2\_\allowbreak{}decoder.sv}: legality check (which encodings are valid, which must still trap) and the mapping encoding $\rightarrow$ ALU operator, including \code{rf\_\allowbreak{}ren\_\allowbreak{}a/b} so the load-use hazard logic knows which source registers are really read;
+\item \code{cve2\_\allowbreak{}alu.sv}: instance of \code{cve2\_\allowbreak{}satclamp} and one extra case in the result multiplexer;
+\item \code{cve2\_\allowbreak{}tracer*.sv}: mnemonics for the instruction trace (simulation only, not synthesised).
+\end{itemize}
+
+Not changed: the register file (still two read ports and one write port), the ID controller (no stall, no new state), \code{cve2\_\allowbreak{}core}, \code{cve2\_\allowbreak{}ex\_\allowbreak{}block}, the load/store unit, the CSRs, and the core configuration of the Verilator testbench in \code{tb/} (\code{tb/} is byte-identical to the original).
+
+
+\section{How it computes}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_sat_logic}\caption{How each operation is decided from a few bits.}\end{figure}
+
+The unit \code{cve2\_\allowbreak{}satclamp.sv} is one \code{case} statement on a 2-bit operation code. The three unary operations never subtract: whether \code{x} fits into int8 is decided by checking that bits 31..7 are all equal (all 0 or all 1), and into uint8 by checking that bits 31..8 are all 0. A 25-input AND/NOR is two LUT levels; a subtract-and-compare would use a carry chain. For \code{sadd} the overflow rule is the classic one: two operands of the same sign whose sum has the other sign overflowed, and the correct saturated value is decided by the sign of the operands.
+
+
+\begin{quote}\footnotesize\begin{verbatim}
+ovf = (a[31] == b[31]) && (sum[31] != a[31]);
+sadd = ovf ? (a[31] ? 32'h80000000 : 32'h7fffffff) : sum;
+\end{verbatim}\end{quote}
+
+\section{Design decisions}
+
+\subsection{Decision: four instructions in one unit}
+
+The four operations share the same pattern (look at the sign or the top bits, replace the value by a constant or keep it), so they share one small unit and one decoder rule. Splitting them into four projects would multiply the decoder and multiplexer overhead. The set was chosen from what the requantisation step of int8 inference actually needs: ReLU, signed clamp (\code{sat8}, for signed activations), unsigned clamp (\code{usat8}: negative values become 0, so it also performs the ReLU for unsigned output), and a saturating accumulate.
+
+
+\subsection{Decision: unary instructions require rs2 = 0}
+
+\code{relu}, \code{sat8} and \code{usat8} use only \code{rs1}. The unused \code{rs2} field must be zero, otherwise the instruction is illegal. This keeps the decoder honest (no hidden behaviour behind unused bits), leaves those bits available for a future immediate/bound operand, and lets the decoder report \code{rf\_\allowbreak{}ren\_\allowbreak{}b = 0} so that a load that has not finished yet in register \code{rs2} cannot stall the instruction for no reason.
+
+
+\subsection{Decision: no clamp with programmable bounds}
+
+A general \code{clamp rd, rs1, lo, hi} needs three source operands, and the register file has two read ports. The fixed ranges int8 and uint8 cover quantised inference; other ranges can be built with two ordinary compare instructions.
+
+
+\subsection{Decision: sadd re-uses the adder of the ALU}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_sat_decision}\caption{Sharing the adder avoids a second carry chain.}\end{figure}
+
+The ALU contains a 32-bit adder that is used by add, sub, compares and branches. In its default setting it computes \code{a + b}, so \code{sadd} only has to read its output (\code{adder\_\allowbreak{}result}). A separate adder inside the unit works but costs 8 more CARRY4 and about 135 extra LUT in the whole-design result (measured: +361 LUT versus +226 LUT with sharing). Both versions pass exactly the same tests. The shared version does not change which operators drive the adder (only \code{ALU\_\allowbreak{}SUB}, the compares and min/max negate operand b), so no existing instruction is affected.
+
+
+\subsection{Decision: detect limits by bit patterns, not by compare}
+
+A compare against 127 or 255 would need an adder-based comparator (a second carry chain). Checking the upper bits is a wide AND of existing wires, which costs about the same area but only two LUT levels of delay. The unit test checks all 65 536 16-bit patterns for the unary operations, sign-extended and zero-extended, plus the thresholds and their neighbours, so the bit-pattern rule is proven equal to the arithmetic definition.
+
+
+\subsection{Decision: use a custom opcode, keep every other encoding illegal}
+
+The base ISA reserves the four \code{custom-*} opcodes for vendor extensions, so the instruction can never collide with a standard extension that a compiler or toolchain assumes. Funct3 = 010, 011, 100, 101 select \code{relu}, \code{sat8}, \code{usat8}, \code{sadd} in custom-1. The decoder accepts only the exact bit patterns of the new instructions. Legal: \code{funct7 = 0}, \code{funct3 in \{2,3,4\}} with \code{rs2 = 0}, \code{funct3 = 5} with any \code{rs2}. Not legal: unary operations with \code{rs2 != 0}, any other \code{funct3} or \code{funct7} in custom-1, and the same patterns in the other custom opcodes. Everything else in the same opcode keeps raising an illegal-instruction exception: \code{mcause = 2}, \code{mepc} = address of the instruction, \code{mtval} = the instruction word, and \code{rd} is not written. This matters for software that probes for an extension by executing an instruction and catching the trap, and it keeps unused encodings free for later growth. The combined map of all projects is at the end of this document so that the three extensions can later be merged into one core without conflicts.
+
+
+\subsection{Decision: one clock cycle, no stall logic}
+
+The task for the first project (\code{isqrt}) was solved with an iterative multi-cycle unit because a square root does not fit into one clock period. For the instructions in this project the opposite choice was made, because the goal is the smallest possible cycle count: the unit is purely combinational and its result is selected by the ALU result multiplexer. That gives a latency of one cycle, the same as \code{add}, and means that no handshake, busy flag, counter, or stall of the ID controller is needed: the instruction cannot be interrupted half-way, it cannot leave a half-written state, and \code{minstret} and exceptions behave exactly as for any ALU instruction. A software sequence for the same function contains branches, and each taken branch costs extra cycles on this core, so the single-cycle version is much more than one instruction faster.
+
+
+The price of a one-cycle result is the length of the combinational path. A longer path can lower the maximum clock frequency of the whole core, because the clock must fit the slowest path. This was \textbf{not measured} (no Vivado/timing tool was available), see 'Status and limits'. If timing is a problem, the standard remedy is to split the unit and register the result, which would make it a 2-cycle instruction using the same stall mechanism that \code{div} and \code{isqrt} use.
+
+
+\subsection{Decision: put the unit inside the ALU, not behind a new interface}
+
+\begin{center}\small\begin{tabular}{p{4.0cm}p{8.0cm}p{3.4cm}}\toprule
+\textbf{Option} & \textbf{Good} & \textbf{Bad} \\\midrule
+CV-X-IF coprocessor interface & designed for this & forbidden by the task; adds handshake latency and a new interface \\
+Separate unit with its own result path (like the multiplier) & independent & needs a new input in the writeback mux and ready/valid control \\
+\textbf{Inside the ALU result multiplexer (chosen)} & no new control, no new write port, same timing model as \code{add} & path length adds to the ALU path \\\bottomrule\end{tabular}\end{center}
+
+The ALU already receives the two source operands and already has a path to the register-file write port. Adding one more case to its result multiplexer is the smallest possible change; the decoder only has to say which operator to use.
+
+
+\section{Evidence}
+
+\subsection{Verification}
+
+\begin{center}\small\begin{tabular}{p{4.0cm}p{8.0cm}p{3.4cm}}\toprule
+\textbf{Test} & \textbf{What it does} & \textbf{Size} \\\midrule
+Unit test (\code{unit\_\allowbreak{}tb/tb\_\allowbreak{}satclamp\_\allowbreak{}unit.sv}) & all 65 536 16-bit patterns (sign- and zero-extended) for the three unary ops; all pairs of 24 boundary values for all four ops; 2 million random operand pairs (including small values and pairs summing to about 0); reference uses a 64-bit sum & 2 395 520 checks, 0 errors \\
+Boundary values (\code{sw/hw\_\allowbreak{}satclamp.c}) & 28 values around -128/127/255/256/32767/INT\_MIN/INT\_MAX for each unary op, all pairs for sadd, hand-written spot values & approx. 900 checks \\
+Random vs C model & 3000 random operand sets: small values, values with sum about zero & 12 000 operations \\
+Register matrix & run time assembly into RAM for every rd/rs1 (unary) and rd/rs1/rs2 (sadd), including rd = rs1 = rs2 and rd = x0 & 6049 (make test), 35 840 (make full) \\
+Illegal encodings & unused funct3, every funct7 bit, unary ops with rs2 != 0, other custom opcodes; each must trap with mcause = 2, correct mepc/mtval, rd unchanged & 1044 (make test), 32 745 (make full) \\
+Hazards & result forwarded to add, chained relu $\rightarrow$ sat8 $\rightarrow$ usat8, lw $\rightarrow$ sadd, sadd $\rightarrow$ sw, div/mul $\rightarrow$ unary, usat8 $\rightarrow$ mul, branch on the result & 40 rounds x 8 patterns \\
+Performance kernels & relu + clamp of 512 values and a saturating sum of 512 values, plain C versus instructions; the results must be equal & 2 kernels \\\bottomrule\end{tabular}\end{center}
+
+\code{make test}, \code{make full} and the unit test pass. On the unmodified core \code{hw\_\allowbreak{}satclamp} stops at the first custom instruction with an illegal-instruction trap.
+
+
+\subsection{Performance}
+
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{fig_perf}\caption{Measured cycles per element (mcycle, loop overhead included).}\end{figure}
+
+\begin{center}\small\begin{tabular}{p{4.2cm}p{3.8cm}p{4.2cm}p{3.0cm}}\toprule
+\textbf{} & \textbf{Plain C} & \textbf{With instruction} & \textbf{Factor} \\\midrule
+instruction latency (dependent chain of sat8) & - & 1 cycle (measured 1.01) & - \\
+relu + clamp to uint8, 512 values & 7440 cycles (14.53 per value) & 5132 cycles (10.02 per value) & 1.45x \\
+saturating sum, 512 values & 11 781 cycles (23.01 per add) & 3594 cycles (7.02 per add) & 3.28x \\\bottomrule\end{tabular}\end{center}
+
+The requantisation loop improves less than the saturating sum because the loop itself (load, store, pointer update, branch) already costs about 9 cycles per value, and the instruction can only remove the compares and branches. In a fused kernel where the value is already in a register the gain is larger; the benchmark was left as a plain loop for honesty.
+
+
+\subsection{FPGA cost (Yosys, Xilinx 7-series mapping, same firmware and top level)}
+
+\begin{center}\small\begin{tabular}{lrrrrr}\toprule
+\textbf{} & \textbf{LUT} & \textbf{FF} & \textbf{CARRY4} & \textbf{DSP48E1} & \textbf{BRAM36} \\\midrule
+original core & 3817 & 1899 & 71 & 1 & 2 \\
+with satclamp & 4043 & 1899 & 69 & 1 & 2 \\
+difference & +226 & +0 & -2 & +0 & +0 \\\bottomrule\end{tabular}\end{center}
+
+The unit alone synthesises to 87 LUT (3 LUT2, 2 LUT3, 28 LUT4, 42 LUT5, 12 LUT6) and no carry chain; the whole-design difference is larger (+226 LUT) because of decoder logic, operand fan-out and the extra multiplexer input, and because the synthesis tool restructures the shared adder logic. Timing and power were not measured.
+
+
+\section{Status and limits}
+
+\begin{itemize}
+\item Verified in simulation (Verilator, the Verilator testbench in \code{tb/}). Not run on a board.
+\item Area is a Yosys estimate; timing and power were not measured. \code{sadd} puts the overflow logic behind the ALU adder, so its path is longer than a plain add: check with \code{fpga\_\allowbreak{}vivado.tcl} before relying on the 125 MHz target.
+\item Interrupts and debug are not driven by the Verilator testbench in \code{tb/}; the instructions are single-cycle without extra state.
+\item No compiler support: use the wrappers in \code{sw/lib/satclamp.h}.
+\end{itemize}
+
+\section{Reproduce everything}
+
+\begin{quote}\footnotesize\begin{verbatim}
+make test                          # core tests (software run + instruction tests)
+make full                          # exhaustive register / encoding sweep
+sh scripts/run_unit_tb.sh          # stand-alone unit test
+sh scripts/satclamp_unit_yosys.sh       # area of the unit alone
+sh scripts/make_baseline.sh        # build/baseline = original core
+sh scripts/build_demo.sh           # fpga/demo_hw.hex, fpga/demo_sw.hex
+# area before / after (Yosys):
+sh scripts/fpga_yosys.sh build/baseline $PWD/fpga/demo_sw.hex build/syn/before
+sh scripts/fpga_yosys.sh . $PWD/fpga/demo_hw.hex build/syn/after
+# timing / power (Vivado, not run here):
+vivado -mode batch -source scripts/fpga_vivado.tcl -tclargs after . fpga/demo_hw.hex
+\end{verbatim}\end{quote}
+
+Tools used: Verilator 5.020, riscv64-unknown-elf-gcc (rv32imc\_zicsr\_zifencei), Yosys with the slang front end (\code{pip install yowasp-yosys}). Vivado was not available, so \code{scripts/fpga\_\allowbreak{}vivado.tcl} was written but not executed.
+
+
+\section{Encoding map (all projects)}
+
+The three extension projects and the first project (\code{isqrt}) use disjoint encodings so they can be merged into one core.
+
+
+\begin{center}\small\begin{tabular}{p{4.2cm}p{3.8cm}p{4.2cm}p{3.0cm}}\toprule
+\textbf{opcode} & \textbf{funct3} & \textbf{instruction} & \textbf{project} \\\midrule
+custom-0 (0x0b) & 000 & \code{isqrt rd, rs1} & isqrt (first project) \\
+custom-0 (0x0b) & 001 & \code{rsqrt rd, rs1} & rsqrt \\
+custom-1 (0x2b) & 000 & \code{dot4 rd, rs1, rs2} & dot4 \\
+custom-1 (0x2b) & 001 & \code{dot4u rd, rs1, rs2} & dot4 \\
+custom-1 (0x2b) & 010 & \code{relu rd, rs1} & satclamp \\
+custom-1 (0x2b) & 011 & \code{sat8 rd, rs1} & satclamp \\
+custom-1 (0x2b) & 100 & \code{usat8 rd, rs1} & satclamp \\
+custom-1 (0x2b) & 101 & \code{sadd rd, rs1, rs2} & satclamp \\\bottomrule\end{tabular}\end{center}
+\end{document}

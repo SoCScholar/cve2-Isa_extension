@@ -1,0 +1,3 @@
+checks: 2395520, errors: 0
+SATCLAMP UNIT TEST PASSED
+- unit_tb/tb_satclamp_unit.sv:66: Verilog $finish

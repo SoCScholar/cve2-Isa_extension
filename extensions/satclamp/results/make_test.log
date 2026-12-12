@@ -1,0 +1,15 @@
+  +cve2_tracer_file_base=build/sw_satclamp +waves=build/sw_satclamp.vcd
+sw_satclamp: reference models
+sw_satclamp: PASSED
+  +cve2_tracer_file_base=build/hw_satclamp +waves=build/hw_satclamp.vcd
+hw_satclamp: tests of relu / sat8 / usat8 / sadd
+  boundary values done
+  12000 random operations done
+  6049 register combinations done
+  1044 illegal encodings trap correctly
+  hazard tests done
+  sat8 latency (dependent chain): 1.01 cycles per instruction
+  PERF relu+clamp to uint8, 512 values: plain C 7440 cycles (14.53 per value), usat8 5132 cycles (10.02 per value), speed-up 1.44x
+  PERF saturating sum of 512 values: plain C (64 bit compare) 11781 cycles (23.00 per add), sadd 3594 cycles (7.01 per add), speed-up 3.27x
+hw_satclamp: PASSED
+ALL TESTS PASSED

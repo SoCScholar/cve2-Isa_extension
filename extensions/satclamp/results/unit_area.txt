@@ -1,0 +1,5 @@
+        3   LUT2
+        2   LUT3
+       28   LUT4
+       42   LUT5
+       12   LUT6
