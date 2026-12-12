@@ -1,0 +1,2 @@
+satclamp relu/sat8/usat8: 12884901888 checks (2^32 inputs x 3 ops), 0 errors
+PASSED

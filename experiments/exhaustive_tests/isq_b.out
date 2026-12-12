@@ -1,0 +1,2 @@
+isqrt: inputs [2147483648,4294967296): 2147483648 ops, latency 8 cycles, 0 errors
+PASSED
