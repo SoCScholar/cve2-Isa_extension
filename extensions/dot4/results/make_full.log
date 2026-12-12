@@ -1,0 +1,11 @@
+hw_dot4: tests of the custom dot4 / dot4u instructions
+  directed values done
+  11192 random operations done
+  65536 rd/rs1/rs2 combinations done
+  32710 illegal encodings trap correctly
+  hazard tests done
+  dot4 latency (dependent chain): 1.06 cycles per instruction
+  PERF int8 dot product of 256 elements, plain C (-O2) vs dot4:
+  PERF   signed:   sw 3594 cycles (14.03 per MAC), hw 715 cycles (2.79 per MAC), speed-up 5.02x
+  PERF   unsigned: sw 3594 cycles, hw 715 cycles, speed-up 5.02x
+hw_dot4: PASSED

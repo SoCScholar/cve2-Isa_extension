@@ -1,0 +1,4 @@
+lane sweep done: 524288 checks
+checks: 4655432, errors: 0
+DOT4 UNIT TEST PASSED
+- unit_tb/tb_dot4_unit.sv:57: Verilog $finish
