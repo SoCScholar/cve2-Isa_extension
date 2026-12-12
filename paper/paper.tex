@@ -1,0 +1,232 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{graphicx,booktabs,amsmath,url,microtype,textcomp}
+\usepackage[colorlinks=true,citecolor=black,urlcolor=blue,linkcolor=black]{hyperref}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\codeurl}{\url{https://github.com/SoCScholar/cve2-isqrt}}
+\begin{document}
+\title{Single-Cycle and Iterative ISA Extensions for Quantised Neural-Network Inference on a Small RISC-V Core}
+\author{\IEEEauthorblockN{Himal Subedi}
+\IEEEauthorblockA{\textit{Doctoral candidate}\\
+Hochschule M\"unchen University of Applied Sciences\\
+Munich, Germany}
+\and
+\IEEEauthorblockN{Stefan Wallentowitz}
+\IEEEauthorblockA{\textit{Faculty of Computer Science and Mathematics}\\
+Hochschule M\"unchen University of Applied Sciences\\
+Munich, Germany\\
+stefan.wallentowitz@hm.edu}}
+\maketitle
+\begin{abstract}
+Microcontroller-class RISC-V cores lack the instructions that dominate quantised neural-network (QNN) inference: packed int8 dot products, saturation, and normalisation arithmetic. We extend the open-source CVE2 core (RV32IMC, two-stage pipeline) with eight custom instructions in four groups, without a coprocessor interface and without changing the register file or the core configuration: an iterative integer square root (\code{isqrt}), an int8 dot product (\code{dot4}, \code{dot4u}), saturating and clamping operations (\code{relu}, \code{sat8}, \code{usat8}, \code{sadd}), and a table-based reciprocal square-root estimate (\code{rsqrt}). For each extension we state the scientific purpose and the design decisions. Loop-level speed-ups over compiled C range from 1.4$\times$ to 9.3$\times$. On two int8 multilayer perceptrons, one synthetic and one trained on handwritten digits (95.9\,\% accuracy, identical to the float model), the instructions need 3.3--3.5$\times$ fewer cycles than hand-optimised C. With all eight instructions in one core the Yosys estimate is +574 LUT (+15\,\%) for a Zynq-7010 mapping, but a place-and-route proxy on a different FPGA family gives an 18\,\% lower clock, so the \emph{estimated} wall-clock gain is about 2.7--2.9$\times$. Making \code{dot4} and \code{rsqrt} two-cycle units reduces the clock loss to 7\,\% and raises the estimated gain to 2.8--3.0$\times$. Timing on the target device, power, and a standard benchmark are not measured; we state these limits explicitly.
+\end{abstract}
+\begin{IEEEkeywords}
+RISC-V, instruction-set extension, quantised neural networks, TinyML, reciprocal square root, saturating arithmetic, FPGA
+\end{IEEEkeywords}
+
+
+\section{Introduction}
+Integer-only inference is the standard way to run neural networks on low-power devices~\cite{jacob2018}. After training, weights and activations are quantised to 8 bits or fewer, the heavy work becomes sums of products of small integers, and each layer ends with a requantisation (rescale, ReLU, clamp). Dedicated accelerators handle this efficiently, but many devices run it on a small general-purpose core. A base RV32IM core~\cite{riscv2019} has no instruction that operates on bytes inside a register, no saturating arithmetic, and no square-root or reciprocal-square-root primitive, so inner loops are dominated by loads, sign extension, compares, and branches.
+
+This paper asks how far a \emph{small} set of instructions can close this gap on an existing open core under strict constraints: the register file keeps two read ports and one write port, the core configuration is unchanged, and no coprocessor interface is used. The contributions are:
+(i) four instruction groups with their encodings, microarchitecture, and the scientific rationale of each decision;
+(ii) a verification methodology based on exhaustive or boundary-complete unit tests and run-time-assembled instruction tests;
+(iii) measured cycle counts for kernels and for a complete small network, an area estimate with all eight instructions in one core, a clock-frequency proxy, and a comparison with a baseline that has the standard Zbb extension, with an explicit statement of what was \emph{not} measured.
+
+The main claim is that, within the two-read-port limit, a small instruction set gives a real whole-network speed-up at moderate area, and that the clock-frequency cost of single-cycle units must be measured because it removes part of the gain.
+
+\section{Related Work}
+\textbf{ISA extensions for QNNs.} PULP-NN~\cite{pulpnn} provides optimised QNN kernels for the RI5CY/XpulpV2 cores, which already support 16- and 8-bit SIMD. XpulpNN~\cite{xpulpnn_date,xpulpnn_tetc} adds nibble (4-bit) and crumb (2-bit) SIMD dot products and a fused execution scheme, with near-linear speed-ups over 8-bit on key kernels. Flex-V~\cite{flexv} encodes the data format in control registers to avoid exponential growth of the encoding space and adds fused Mac\&Load instructions. Armeniakos et al.~\cite{armeniakos} propose three mixed-precision MAC instructions with multi-pumped soft-SIMD hardware and expose them to the compiler. MiniFloat-NN~\cite{minifloat} extends this to low-precision floating-point training with expanding sum-of-dot-product instructions. On the software side, CMSIS-NN~\cite{cmsisnn} optimises int8 kernels for Arm Cortex-M cores.
+
+\textbf{Extension interfaces.} The Core-V eXtension Interface (CV-X-IF)~\cite{cvxif} lets a coprocessor implement custom or standard instructions behind an issue/commit/result handshake, so that the host core needs only minimal decoder changes; it originated in the PULP and Snitch projects. Dolmeta et al.~\cite{dolmeta} use it to attach a Keccak coprocessor with three custom instructions.
+
+\textbf{Ibex-based designs.} Closest to our setting are extensions of Ibex, the core family CVE2 derives from. Armeniakos et al.~\cite{armeniakos} use Ibex as the proof-of-concept microarchitecture for their mixed-precision MAC instructions, and MaRVIn~\cite{marvin} extends the idea to nine mixed-precision configurations. STAR-MAC~\cite{starmac} replaces the 16-bit multiplier of Ibex's multiplier/divider with a precision-scalable one and adds MAC instructions for 32-bit and 16/8/4-bit operands. Risso et al.~\cite{risso} give an Ibex ALU a third input and the register file a third read port to support SIMD sum-of-dot-product instructions on int4/int8 data. The packed-SIMD P extension~\cite{pext} is still a draft proposal (version 020, March 2026); it defines saturating and narrowing instructions with up to three register operands, where the destination can also be read as an accumulator.
+
+\textbf{Positioning.} These works concentrate on (mixed-precision) multiply-accumulate. We differ in three points: the register file keeps its two read ports, so accumulate forms that read the destination (as in the P draft or with a third port as in~\cite{risso}) are excluded by design; we also cover the operations around the MAC (saturation, normalisation) and an exact iterative root unit; and we document every design decision against a measured cost. We do not claim better MAC throughput than the cited mixed-precision designs, which support narrower formats and fused accumulation.
+
+\section{Platform and Method}
+\textbf{Core.} CVE2~\cite{cve2} is a two-stage (IF, ID/EX) RV32IMC core derived from Ibex. Integer instructions execute in one ID/EX cycle: the decoder selects an ALU operator, the ALU computes, and the result multiplexer feeds the register-file write port. Multi-cycle instructions (divide) stall the ID controller through a dedicated state. We keep the configuration (\code{RV32MFast}, no bit-manipulation, two read ports).
+
+\textbf{Encoding.} All instructions are R-type in the reserved \code{custom-0} (\code{0x0b}) and \code{custom-1} (\code{0x2b}) opcodes (Table~\ref{tab:enc}; eight instructions in total). Unused patterns in these opcodes remain illegal and raise \code{mcause}\,=\,2 with correct \code{mepc}/\code{mtval} and without writing \code{rd}.
+
+\begin{table}[t]\centering\caption{Encodings (funct7\,=\,0). Unary instructions require rs2\,=\,0.}\label{tab:enc}
+\footnotesize\begin{tabular}{@{}llll@{}}\toprule
+opcode & funct3 & instruction & operation\\\midrule
+custom-0 & 000 & \code{isqrt} & $\lfloor\sqrt{rs1}\rfloor$\\
+custom-0 & 001 & \code{rsqrt} & $\approx 2^{32}/\sqrt{rs1}$\\
+custom-1 & 000/001 & \code{dot4}/\code{dot4u} & $\sum_{i<4}a_ib_i$ (s$\times$s / u$\times$s)\\
+custom-1 & 010 & \code{relu} & $\max(x,0)$\\
+custom-1 & 011/100 & \code{sat8}/\code{usat8} & clamp to $[-128,127]$ / $[0,255]$\\
+custom-1 & 101 & \code{sadd} & saturating signed $a{+}b$\\\bottomrule
+\end{tabular}\end{table}
+
+\begin{figure}[t]\centering\includegraphics[width=0.97\columnwidth]{fig_arch.pdf}
+\caption{Placement of the units. The single-cycle units sit inside the ALU result multiplexer; \code{isqrt} reuses the multi-cycle stall mechanism of the divider.}\label{fig:arch}\end{figure}
+
+\textbf{Evaluation.} Designs are simulated with Verilator on the CVE2 testbench; cycles are read from \code{mcycle} on the simulated core and include loop overhead. Software baselines are compiled C (\code{-O2}, RV32IMC). Area comes from Yosys (Xilinx 7-series mapping, same top level and firmware before and after) for the Zynq-7010. Vivado was not available, so clock frequency is compared only with a place-and-route proxy for a Lattice ECP5 (nextpnr, Section~\ref{sec:res}); power was not measured.
+
+\section{The Extensions and Their Purpose}
+\subsection{isqrt: integer square root}
+\emph{Purpose.} Norms, variances, and distance computations require $\lfloor\sqrt{x}\rfloor$ for unsigned 32-bit $x$; without hardware this costs about 149 cycles per call in software on this core. A square root is not a one-cycle operation at the target clock, so it is the one iterative unit. \emph{Design.} A restoring digit-by-digit recurrence~\cite{ercegovac} resolves one result bit per step with a subtract-and-compare; 16 steps plus start give a latency of 17 cycles. A parameter resolves two bits per cycle by chaining two subtractors (9 cycles, +35 LUT and 5 more CARRY4 for the unit). The unit uses the divider's stall path, so no new pipeline control exists. The result is a registered value of 0..65535.
+
+\subsection{dot4, dot4u: packed int8 dot product}
+\emph{Purpose.} The inner loop of convolutional and fully connected layers is $\sum a_iw_i$. Packing four int8 values per 32-bit word cuts load count 4$\times$ and replaces four multiplies and three adds by one instruction. \emph{Design.} Four lanes multiply byte pairs; operand $a$ is widened to 9 bits (sign bit or zero) so one signed 9$\times$8 multiplier serves both signed (\code{dot4}) and unsigned-activation (\code{dot4u}) operation, which matches ReLU outputs in 0..255 and signed weights. Products (17 bit) feed a 19-bit adder tree and are sign-extended. The result range is $-130560\le r\le 129540$ ($4\cdot255\cdot(-128)$ and $4\cdot255\cdot127$ for \code{dot4u}; $4\cdot128\cdot128=65536$ is the maximum for \code{dot4}), which fits 18 bits, so one instruction cannot overflow. \emph{Decision.} No accumulator operand: a fused $acc+\mathrm{dot4}$ would need a third read port, which the constraint forbids (cf.\ Mac\&Load in~\cite{flexv}, which changes the register-file interface); a separate \code{add} costs one of about 11 loop cycles. The synthesiser mapped the lane multipliers to four DSP48E1 slices.
+
+\subsection{satclamp: relu, sat8, usat8, sadd}
+\emph{Purpose.} Requantisation clamps 32-bit accumulators to the int8/uint8 range; without saturation an overflow wraps a near-maximal value to a large negative one. Software needs compares and branches, and every taken branch costs cycles. \emph{Design.} ``Fits in int8'' is decided by checking that bits 31..7 are all equal, ``fits in uint8'' by bits 31..8 being zero, so no comparator or carry chain is needed. For \code{sadd}, overflow is $(a_{31}=b_{31})\wedge(s_{31}\neq a_{31})$ and the saturated value follows $a_{31}$. \emph{Decision.} \code{sadd} reads the existing ALU adder instead of instantiating its own: bit-identical results, whole-design cost +226 instead of +361 LUT. Unary operations require rs2\,=\,0, so the decoder reports no second source read and unused bits cannot become hidden operands.
+
+\subsection{rsqrt: reciprocal square-root estimate}
+\emph{Purpose.} Layer, RMS, and L2 normalisation need $1/\sqrt{v}$; exact software costs an integer square root plus a division. \emph{Design.} Write $x=t\cdot 2^{2e}$ with $t\in[1,4)$, so $x^{-1/2}=t^{-1/2}2^{-e}$. A leading-one detector gives $n$; $e=\lfloor n/2\rfloor$, and the parity of $n$ selects $t\in[1,2)$ or $[2,4)$. The six bits below the leading one and the parity address a 128-entry table of $\mathrm{round}(1024\,t_\mathrm{mid}^{-1/2})$; the result is $T\ll(22-e)$ in Q0.32. Sampling the cell centre halves the worst-case error versus the cell edge (0.425\,\% vs.\ 0.789\,\%, Python model); the maximum error over all inputs is 0.425\,\% (7.9 bits), enough for 8-bit data and as a seed for software Newton--Raphson, which gives about 15.2 correct bits after one step in the worst case (error $\approx1.5\varepsilon^2$; 15.4 bits on 400 random inputs, a sample maximum). The unit has no adder or multiplier, hence no interference with the ALU or DSP and a one-cycle result; $x=0$ returns \code{0xFFFFFFFF}.
+
+\begin{figure*}[t]\centering\includegraphics[width=0.62\textwidth]{fig_rsqrt_math.pdf}
+\caption{\code{rsqrt} approximation. Left: the 128-entry table (red) follows $1024\,t^{-1/2}$ with one value per cell. Right: relative error over the 32-bit input range; the maximum is 0.425\,\% (at $x=2$).}\label{fig:rsqrt}\end{figure*}
+
+\begin{table*}[t]\centering\caption{Design decisions and their evidence. Each decision is justified by a constraint of the platform or by a measurement.}\label{tab:dec}
+\footnotesize\begin{tabular}{@{}p{3.0cm}p{5.4cm}p{5.2cm}p{3.2cm}@{}}\toprule
+decision & rationale & alternative rejected & measured effect\\\midrule
+two-operand instructions only & register file has 2 read ports; changing it alters the core configuration & fused $acc+\mathrm{dot4}$, three-operand clamp & +1 add per 4 MACs\\
+unit inside ALU result mux & no new control, same timing model as \code{add} & coprocessor interface (handshake latency, extra control) & 1-cycle latency\\
+\code{sadd} shares the ALU adder & the adder default is $a+b$ & private 32-bit adder & $-135$ LUT\\
+limits by bit patterns & AND of existing wires, 2 LUT levels & subtract-and-compare (carry chain) & unit: 87 LUT, no CARRY4\\
+signed and unsigned $a$ operand & activations 0..255, weights $-128..127$ & unsigned$\times$unsigned mode (second multiplier) & +1 gate per lane\\
+table centre sampling & halves the approximation error at no cost & cell-edge values & 0.789\,\% $\to$ 0.425\,\%\\
+iterative \code{isqrt}, 2 bit/cycle & a square root does not fit one clock & one-cycle combinational root & 17 $\to$ 9 cycles, +35 LUT\\
+unused encodings illegal & software can probe by trapping; encodings stay free & permissive decode & 32\,k illegal encodings tested\\\bottomrule
+\end{tabular}\end{table*}
+
+\section{Using the Extensions in a Quantised Layer}
+The instructions are designed to compose in one layer of an int8 network (Fig.~\ref{fig:layer}). For an output neuron, the inner loop loads one 32-bit word of activations and one of weights and issues \code{dot4u} (unsigned activations after ReLU, signed weights); the 32-bit accumulator receives the result by an ordinary \code{add}. After the loop, the bias is added with \code{sadd}, so an overflow saturates instead of wrapping; the accumulator is rescaled to the output range with the existing RV32M instruction \code{mulh} and a shift (fixed-point scale, no new instruction); and \code{usat8} clamps the value to 0..255 and performs the ReLU in the same instruction. A normalisation layer obtains its scale from \code{isqrt} (exact, for example for a standard deviation) or from \code{rsqrt} (approximate, for example for RMS or L2 normalisation), followed by one \code{mulhu} per element to apply the Q0.32 factor.
+
+\begin{figure}[t]\centering\scriptsize
+\begin{minipage}{0.97\columnwidth}\begin{verbatim}
+for (o = 0; o < OUT; o++) {
+  acc = 0;
+  for (i = 0; i < IN/4; i++)
+    acc += dot4u(x[i], w[o][i]);  // 4 MAC
+  acc = sadd(acc, bias[o]);       // saturate
+  q = mulh(acc, scale[o]) >> sh;  // RV32M
+  y[o] = usat8(q);                // ReLU+clamp
+}
+inv = rsqrt(ss);                  // ~2^32/sqrt(ss)
+for (o = 0; o < OUT; o++)         // ss = sum y[o]^2
+  z[o] = usat8(mulhu(y[o]*K, inv)); // K = 255
+\end{verbatim}\end{minipage}
+\caption{Pseudo-code of a quantised fully connected layer with the new instructions (each call of \code{dot4u}, \code{sadd}, \code{usat8}, \code{rsqrt} is one custom instruction, used through inline-assembly wrappers).}\label{fig:layer}\end{figure}
+
+\textbf{Normalisation and scale.} \code{rsqrt} returns $\approx 2^{32}/\sqrt{x}$ as a Q0.32 fraction. For a vector $y$ of 8-bit activations and $x=\sum y_i^2$, the product $y_i/\sqrt{x}$ lies in $[0,1]$, so the high word of \code{mulhu(y,inv)} would be 0 or 1 and almost all information would be lost. The output scale $K$ (255 in our benchmark, which maps the largest possible result to the top of the uint8 range) is therefore applied \emph{before} the multiplication, and the result is clamped with \code{usat8}. The 0.425\,\% error of \code{rsqrt} is about one 8-bit step at full scale ($1/255=0.39\,\%$), so it is acceptable for the normalised output; if more accuracy is needed, one Newton--Raphson step reduces the error to about $3\cdot 10^{-5}$, i.e.\ about 15 correct bits instead of 8 (Fig.~\ref{fig:nr}).
+
+\begin{figure}[t]\centering\includegraphics[width=0.7\columnwidth]{fig_rsqrt_nr.pdf}
+\caption{Accuracy of \code{rsqrt} in correct bits: the table estimate (one instruction), one and two optional Newton--Raphson steps in integer arithmetic.}\label{fig:nr}\end{figure}
+
+\textbf{Cost accounting.} The measured loop of 256 int8 multiply-accumulates takes 715 cycles with \code{dot4u} versus 3594 in C. The requantisation tail adds one or two single-cycle instructions per output instead of a compare-and-branch sequence that costs 10--23 cycles in the measured C kernels. Because every unit has a fixed latency (one cycle, or 9 or 17 cycles for \code{isqrt}) and none has data-dependent timing, per-layer latency is predictable, which matters for real-time inference; the only data-dependent effect is the memory system. A whole-network speed-up depends on the layer mix, the memory system, and the compiler; Section~6 reports one measured example.
+
+\textbf{Software support.} A compiler does not emit these instructions automatically; the accompanying source archive (RTL patches, tests, scripts) provides inline-assembly wrappers (\code{.insn r}) and C reference models used by the tests. Auto-vectorisation of int8 dot-product loops to \code{dot4} would be a natural compiler pattern, similar in spirit to the compiler-level exposure in~\cite{armeniakos}, but was not implemented.
+
+\section{Results}\label{sec:res}
+\textbf{Verification.} Every unit has a stand-alone test, and every instruction a core test in which the instruction word is assembled at run time into RAM, so that all \code{rd}/\code{rs1}/\code{rs2} combinations and illegal encodings are executed. For the one-input units the unit tests are exhaustive over all $2^{32}$ operands against an independently written C reference (Table~\ref{tab:ver}); the two-input units (\code{dot4}, \code{sadd}) cannot be exhaustive ($2^{64}$) and use all byte pairs per lane, boundary cases, and random operands. All tests pass on every configuration built (single units, all eight instructions together, and the pipelined variants); the unmodified core fails the hardware tests at the first custom instruction with the expected trap, which shows the tests detect missing support.
+
+\begin{table}[t]\centering\caption{Verification (all pass). ``Sweep'' = register and encoding matrix of \code{make full}.}\label{tab:ver}
+\footnotesize\setlength{\tabcolsep}{3pt}\begin{tabular}{@{}lll@{}}\toprule
+unit & unit-test checks & core-level sweep\\\midrule
+isqrt & all $2^{32}$ (2 bit/cycle) & register, encoding tests\\
+dot4 & 4.66\,M (all byte pairs) & 65\,536 regs, 32\,710 illegal\\
+satclamp & all $2^{32}\times 3$ unary + 2.4\,M & 35\,840 regs, 32\,745 illegal\\
+rsqrt & all $2^{32}$ inputs, max.\ error 0.425\,\% & 1\,024 regs, 32\,770 illegal\\
+all eight & -- & all tests above, plus MLP\\\bottomrule
+\end{tabular}\end{table}
+
+\textbf{Performance.} Table~\ref{tab:perf} gives measured cycles. The instruction latency is one cycle for all single-cycle units. Loop-level gains are below the per-instruction gain because loads, stores, and loop control remain; e.g.\ the ReLU-clamp loop gains only 1.4$\times$ because memory operations dominate.
+
+\begin{table}[t]\centering\caption{Measured cycles (simulation, loop overhead included) against plain C compiled with \code{-O2}.}\label{tab:perf}
+\footnotesize\begin{tabular}{@{}lccc@{}}\toprule
+kernel & plain C & extension & speed-up\\\midrule
+int8 dot product, 256 el.\ (per MAC) & 14.04 & 2.79 & 5.0$\times$\\
+saturating add (per add) & 23.0 & 7.0 & 3.3$\times$\\
+ReLU + clamp to uint8 (per value) & 14.5 & 10.0 & 1.4$\times$\\
+rsqrt (per value; same algorithm in C) & 42.13 & 8.04 & 5.24$\times$\\
+rsqrt + 1 Newton--Raphson step & 78.66 & 44.04 & 1.79$\times$\\
+isqrt loop, 1 bit / cycle (latency 17) & 149 & 24 & 6.2$\times$\\
+isqrt loop, 2 bit / cycle (latency 9) & 149 & 16 & 9.3$\times$\\\bottomrule
+\end{tabular}\end{table}
+
+
+
+\textbf{Area.} The unmodified design needs 3817 LUT, 1899 FF, 71 CARRY4, 1 DSP (Yosys, 7-series mapping). Table~\ref{tab:area} lists each unit alone and all eight instructions in one core. The separate deltas add up to +1010 LUT, but the combined core costs only +574 LUT (+15.0\,\%) and +68 FF (the \code{isqrt} state), because the units share the ALU adder, operand wiring, and decode logic, and because the synthesiser optimises the whole design together. The estimate is context dependent: \code{isqrt} alone is +331 LUT but only about +23 LUT on top of the other three units. We therefore trust the all-in-one build and treat single-unit deltas as indicative.
+
+\textbf{Clock frequency (proxy).} Vivado was not available, so the clock was compared with a proxy: the whole FPGA top level was placed and routed with nextpnr for a Lattice ECP5, three seeds per design, one constraint. This does \emph{not} give the Zynq frequency, but it shows relative changes. The baseline reached 39.4\,MHz (38.5, 40.6, 39.1); the core with all eight instructions 32.4\,MHz (32.5, 31.8, 32.8), i.e.\ 18\,\% lower (seed spread about $\pm$1--2\,MHz). Individually, \code{dot4} lowers the proxy clock by about 11\,\%, \code{rsqrt} by about 15\,\%, and \code{satclamp} by about 5\,\%. The critical path of the three-unit core runs through the \code{dot4} multiplier and adder tree.
+
+\textbf{Pipelining the long units.} Making only \code{dot4} a two-cycle unit (registered products, then the sum; same stall mechanism as \code{isqrt}) did not help: it cost +118 LUT and +69 FF, lengthened the dot-product loop from 715 to 779 cycles, and left the proxy clock at 31.8\,MHz, because \code{rsqrt} then limits it. Making \code{rsqrt} two-cycle as well (leading-one detection and normalisation in the first cycle, table and shift in the second) raised the proxy clock to 36.7\,MHz (36.5, 37.4, 36.1), only 7\,\% below the baseline, at +721 LUT and +151 FF in total. In every build, including the unmodified core, the reported critical path begins at a memory output register, so the remaining loss is spread over decode and result-multiplexer loading rather than one arithmetic unit. The price is one more cycle per \code{rsqrt} (9 instead of 8 cycles per value in a loop) and per \code{dot4}.
+
+\begin{table}[t]\centering\caption{Whole-design cost vs.\ unmodified core. $\Delta$LUT/FF/DSP: Yosys (7-series). $f$: ECP5 place-and-route proxy, mean of 3 seeds; n/m = not measured.}\label{tab:area}
+\footnotesize\setlength{\tabcolsep}{2.5pt}\begin{tabular}{@{}lccccc@{}}\toprule
+ & $\Delta$LUT & $\Delta$FF & $\Delta$DSP & latency & $f$ (MHz)\\\midrule
+baseline & 0 & 0 & 0 & -- & 39.4\\
+isqrt (2 bit/cycle) & +331 & +68 & 0 & 9 & n/m\\
+dot4/dot4u & +116 & 0 & +4 & 1 & 35.0\\
+satclamp & +226 & 0 & 0 & 1 & 37.6\\
+rsqrt & +337 & 0 & 0 & 1 & 33.6\\
+dot4+satclamp+rsqrt & +551 & 0 & +4 & 1 & 32.6\\
+\textbf{all eight} & \textbf{+574} & +68 & +4 & 1 / 9 & 32.4\\
+all eight, 2-cycle dot4 & +692 & +137 & +4 & 2 / 9 & 31.8\\
+all eight, 2-cycle dot4, rsqrt & +721 & +151 & +4 & 2 / 9 & 36.7\\
+\emph{Zbb (RV32BBalanced)} & +1041 & +1 & 0 & 1 & n/m\\\bottomrule
+\end{tabular}\end{table}
+
+\textbf{Whole network, synthetic.} Loop gains do not show application benefit, so a complete small network was run first: an int8 multilayer perceptron with 128 inputs, a 128-unit and a 64-unit hidden layer, 12 outputs, an RMS normalisation using \code{rsqrt}, and 25\,344 MACs per inference. Weights are pseudo-random, so this measures integer-kernel execution, not accuracy. Three bit-identical implementations ran on the all-eight core: plain C, hand-optimised C (word loads, branch-free clamp and saturating add), and the new instructions. Table~\ref{tab:mlp} shows 349\,488, 267\,791, and 76\,777 cycles per inference: 4.55$\times$ and 3.49$\times$ fewer cycles. Dividing by the proxy clocks (baseline 39.4\,MHz, all-eight core 32.4\,MHz), the estimated wall-clock gain is 3.7$\times$ and 2.9$\times$. With the two-cycle \code{dot4}, inference takes 83\,113 cycles, so the time gain falls to 3.4$\times$ over plain C and 2.6$\times$ over optimised C. With two-cycle \code{dot4} and \code{rsqrt} (83\,114 cycles, 36.7\,MHz) it is 3.9$\times$ and 3.0$\times$. For a fairer software baseline the network was also compiled with Zbb (\code{min}/\code{max} clamp) for a core with \code{RV32BBalanced}: optimised C falls to 245\,376 cycles (8\,\% fewer) and the instructions still win by 3.20$\times$ in cycles. That Zbb configuration costs +1041 LUT because it also adds count, rotate, and sign-extension logic, more than all eight extensions together.
+
+\textbf{A trained network with accuracy.} MLPerf Tiny could not be run: its data sets (CIFAR-10, Speech Commands, and others) and reference models could not be downloaded in the environment used. As a real, but much smaller, substitute we trained a 64--64--32--10 perceptron on the handwritten-digits data set bundled with scikit-learn (1797 images of 8$\times$8 pixels; 1168 for training, 629 for test), with the input normalised by \code{rsqrt} exactly as in the integer pipeline. After post-training quantisation (int8 weights, uint8 activations, fixed-point requantisation, no retraining) the integer-exact model reaches 95.87\,\% test accuracy, identical to the float model (95.87\,\%). Sixty test images were run on the simulated core in all three implementations; all produced exactly the labels of the integer model (59 of 60 correct). Table~\ref{tab:mlp} gives the cycles per image: 92\,896 (plain), 70\,372 (optimised), and 21\,508 or 23\,125 with the instructions (single-cycle and two-cycle \code{dot4} and \code{rsqrt}), i.e.\ 3.27$\times$ and 3.04$\times$ fewer cycles than optimised C. With the proxy clocks the estimated gain over optimised C is 2.7$\times$ and 2.8$\times$.
+
+\begin{table}[t]\centering\caption{Cycles per inference and proxy time (cycles divided by the proxy clock of the respective core; ``2c'' = two-cycle \code{dot4} and \code{rsqrt}). The Zbb row is the synthetic network on a Zbb core.}\label{tab:mlp}
+\footnotesize\setlength{\tabcolsep}{2.5pt}\begin{tabular}{@{}lccc@{}}\toprule
+ & plain C & optim.\ C & instr.\\\midrule
+\multicolumn{4}{@{}l}{\emph{Synthetic MLP (25\,344 MACs), cycles}}\\
+single-cycle units & 349\,488 & 267\,791 & 76\,777\\
+two-cycle \code{dot4} only & 349\,488 & 267\,791 & 83\,113\\
+2c & 349\,488 & 267\,791 & 83\,114\\
+Zbb core and compiler & 348\,728 & 245\,376 & 76\,752\\
+\multicolumn{4}{@{}l}{\emph{Synthetic MLP, proxy time ($\mu$s)}}\\
+single-cycle units & 8\,868 & 6\,795 & 2\,373\\
+2c & 8\,868 & 6\,795 & 2\,268\\
+\multicolumn{4}{@{}l}{\emph{Digits MLP, cycles per image}}\\
+single-cycle units & 92\,896 & 70\,372 & 21\,508\\
+2c & 92\,896 & 70\,372 & 23\,125\\
+\multicolumn{4}{@{}l}{\emph{Digits MLP, proxy time per image ($\mu$s)}}\\
+single-cycle units & 2\,357 & 1\,786 & 665\\
+2c & 2\,357 & 1\,786 & 631\\\bottomrule
+\end{tabular}\end{table}
+
+\section{Discussion}
+\textbf{Single-cycle versus pipelined units.} A square root has a long dependent chain and is built as a multi-cycle unit; the other operations are short in cycle count, but not in clock period: the proxy shows an 18\,\% lower clock for the core with all eight single-cycle instructions, which cancels part of the cycle gain (3.49$\times$ in cycles, 2.9$\times$ in time on the synthetic network). Pipelining only \code{dot4} did not help, because \code{rsqrt} then limited the clock; pipelining both reduced the loss to 7\,\% and gave the best estimated time (3.0$\times$ and 2.8$\times$ on the two networks), even though it needs more cycles. The rule is that every unit longer than the baseline's own critical path must be pipelined, and the area grows by registers ($+$83 FF).
+
+\textbf{Which instruction matters.} In the network, the normalisation step is only 1.4\,\% of the optimised-C cycles (3626 of 267\,791); the rest is dot products and requantisation, so \code{dot4} carries most of the gain and \code{sadd} and \code{usat8} remove overhead around it. \code{rsqrt} matters little in cycles in these small networks (3626 to 3331 cycles in the synthetic one) but its clock cost is the largest of the single units (about 15\,\%), which is why it had to be pipelined. \code{isqrt} is the weakest link to quantised networks: a root is needed for L2 or standard-deviation normalisation, but common normalisations (RMS and layer norm) need a reciprocal root, which \code{rsqrt} provides, so \code{isqrt} is included as the exact, general-purpose iterative case and as a study of the multi-cycle mechanism rather than because a specific network needs it.
+
+\textbf{ALU integration versus CV-X-IF.} An interface such as CV-X-IF~\cite{cvxif} gives modularity, state-holding accelerators, and reuse across cores, but each instruction pays interface handshake latency and extra control. For short, stateless, ALU-like operations, integration into the ALU gives one-cycle latency and no new control, at the cost of a core-specific patch. We did not implement a CV-X-IF variant, so this comparison is qualitative; a measured comparison is future work.
+
+\textbf{Threats to validity.} Results are simulation-only. Area is an open-tool estimate that varies between runs of the synthesiser (the same logic changed the whole-design delta by up to a few tens of LUTs); clock frequency is only a proxy from another FPGA family (the ranking of designs could change after Vivado place-and-route for the Zynq), power and energy are unmeasured, the area deltas depend on the synthesiser context, and the trained network is a small digits classifier, not an MLPerf Tiny model; interrupts and debug requests are not exercised by the testbench. Speed-ups depend on compiler output and on the memory latency of the simulated system. The hand-optimised C baseline is not assembly, and an MLPerf Tiny model could not be run here.
+
+\section{Conclusion}
+Eight instructions in four groups give 1.4--9.3$\times$ loop-level speed-ups on a minimal RISC-V core. With all eight in one core, int8 networks run in 3.3--3.5$\times$ fewer cycles than hand-optimised C at +574 LUT (+15\,\%); a trained digits classifier keeps its float accuracy (95.9\,\%) after quantisation. Single-cycle units lower the proxy clock by 18\,\%, so the estimated wall-clock gain is 2.7--2.9$\times$; pipelining \code{dot4} and \code{rsqrt} restores most of the clock (7\,\% loss) and gives 2.8--3.0$\times$ at +721 LUT. The register file, configuration, and interface are unchanged. The design lessons are: keep operations two-operand to fit the existing ports; reuse existing datapath (the ALU adder for \code{sadd}); decide ranges by bit patterns rather than comparators; accept an approximate result (\code{rsqrt}, 0.425\,\%) when the application tolerates it; keep every unused encoding illegal; and measure the clock, because single-cycle units cost frequency and pipelining only one of them does not help. Future work: Vivado timing and power/energy per inference on the Zynq board, an MLPerf Tiny model with TensorFlow Lite Micro, a fused accumulate variant with a third read port, compiler intrinsics, and a measured CV-X-IF comparison.
+
+\section*{Code Availability}
+The RTL patches, tests, firmware, scripts, and the exhaustive test harnesses are available at \codeurl.
+
+\begin{thebibliography}{99}\scriptsize\setlength{\itemsep}{0pt}
+\bibitem{jacob2018} B.~Jacob \emph{et al.}, ``Quantization and training of neural networks for efficient integer-arithmetic-only inference,'' in \emph{Proc. IEEE CVPR}, 2018.
+\bibitem{riscv2019} A.~Waterman and K.~Asanovi\'c (eds.), \emph{The RISC-V Instruction Set Manual, Vol.~I: Unprivileged ISA}, RISC-V International.
+\bibitem{pulpnn} A.~Garofalo \emph{et al.}, ``PULP-NN: Accelerating quantized neural networks on parallel ultra-low-power RISC-V processors,'' arXiv:1908.11263.
+\bibitem{xpulpnn_date} A.~Garofalo, G.~Tagliavini, F.~Conti, D.~Rossi, and L.~Benini, ``XpulpNN: Accelerating quantized neural networks on RISC-V processors through ISA extensions,'' in \emph{Proc. DATE}, 2020, doi:10.23919/DATE48585.2020.9116529.
+\bibitem{xpulpnn_tetc} A.~Garofalo \emph{et al.}, ``XpulpNN: Enabling energy efficient and flexible inference of quantized neural networks on RISC-V based IoT end nodes,'' \emph{IEEE Trans. Emerg. Topics Comput.}, 2021, doi:10.1109/TETC.2021.3072337.
+\bibitem{flexv} A.~Nadalini \emph{et al.}, ``A 3 TOPS/W RISC-V parallel cluster for inference of fine-grain mixed-precision quantized neural networks,'' in \emph{Proc. IEEE ISVLSI}, 2023, doi:10.1109/ISVLSI59464.2023.10238679.
+\bibitem{armeniakos} G.~Armeniakos, A.~Maras, S.~Xydis, and D.~Soudris, ``Mixed-precision neural networks on RISC-V cores: ISA extensions for multi-pumped soft SIMD operations,'' in \emph{Proc. ICCAD}, 2024, arXiv:2407.14274.
+\bibitem{minifloat} L.~Bertaccini \emph{et al.}, ``MiniFloat-NN and ExSdotp: An ISA extension and a modular open hardware unit for low-precision training on RISC-V cores,'' arXiv:2207.03192, 2022.
+\bibitem{cmsisnn} L.~Lai, N.~Suda, and V.~Chandra, ``CMSIS-NN: Efficient neural network kernels for Arm Cortex-M CPUs,'' arXiv:1801.06601, 2018.
+\bibitem{cvxif} OpenHW Group, ``Core-V eXtension interface (CV-X-IF) specification,'' \url{https://github.com/openhwgroup/core-v-xif}.
+\bibitem{dolmeta} A.~Dolmeta, M.~Martina, and G.~Masera, ``Exploring the new CV-X-IF interface to customize RISC-V instruction sets: a case of study in cryptography,'' Springer, doi:10.1007/978-3-031-84100-2\_5.
+\bibitem{marvin} G.~Armeniakos, A.~Maras, S.~Xydis, and D.~Soudris, ``MaRVIn: A cross-layer mixed-precision RISC-V framework for DNN inference, from ISA extension to hardware acceleration,'' arXiv:2509.15187, 2025.
+\bibitem{starmac} E.~Manca, L.~Urbinati, and M.~R.~Casu, ``Accelerating mixed-precision QNN inference on RISC-V MCUs with the STAR-MAC unit,'' \emph{IEEE Access}, vol.~13, pp.~208533--208548, 2025, doi:10.1109/ACCESS.2025.3641382.
+\bibitem{risso} M.~Risso \emph{et al.}, ``HW-SW optimization of DNNs for privacy-preserving people counting on low-resolution infrared arrays,'' arXiv:2402.01226, 2024.
+\bibitem{pext} J.~Hauser, ``Proposed instructions for the RISC-V Base P extension,'' draft proposal, version 020, Mar.\ 2026 (not ratified), \url{https://www.jhauser.us/RISCV/ext-P/RVP-baseInstrs-020.pdf}.
+\bibitem{cve2} OpenHW Group, ``CVE2 RISC-V core,'' \url{https://github.com/openhwfoundation/cve2}.
+\bibitem{ercegovac} M.~D.~Ercegovac and T.~Lang, \emph{Digital Arithmetic}. Morgan Kaufmann, 2004.
+\end{thebibliography}
+\end{document}
