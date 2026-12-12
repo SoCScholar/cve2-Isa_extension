@@ -1,0 +1,16 @@
+  PERF plain C: 348728   optimised C: 245376   custom instructions: 76752
+  PERF speed-up of the instructions: 4.54x vs plain, 3.19x vs optimised C
+  PERF per layer (last input) plain / opt / hw: L1 217478/156177/47367  norm 3242/3626/3331  L2+L3 127886/85461/25943
+  PERF cycles per image: plain C 94360, optimised C 66907, custom instructions 21508 (3.11x vs optimised C)
+min/max instructions in the compiled mlp_bench: 6
+       73   CARRY4
+     1889   FDCE
+       11   FDPE
+        3   LUT1
+      457   LUT2
+      690   LUT3
+     1035   LUT4
+     1646   LUT5
+     1027   LUT6
+# Area: sum of LUT1..LUT6 = 4858 (unmodified core 3817, +1041); FDCE+FDPE = 1900 (1899, +1); CARRY4 73 (71).
+# Note: the "3.19x" printed above by the older mlp_bench is a truncation of 245376/76752 = 3.197 (3.20x).
