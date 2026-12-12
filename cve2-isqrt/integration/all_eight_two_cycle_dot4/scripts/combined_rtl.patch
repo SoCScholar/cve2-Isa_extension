@@ -1,0 +1,179 @@
+diff -ruN a/cve2/rtl/cve2_alu.sv b/cve2/rtl/cve2_alu.sv
+--- a/cve2/rtl/cve2_alu.sv	2026-12-12 12:56:51.777667175 +0100
++++ b/cve2/rtl/cve2_alu.sv	2026-12-12 12:56:51.779881313 +0100
+@@ -1313,6 +1313,36 @@
+     assign imd_val_we_o        = '{default: '0};
+   end
+ 
++  ///////////////////////////
++  // dot4 + satclamp (custom) //
++  ///////////////////////////
++  logic [31:0] dot4_result, sat_result;
++
++  cve2_dot4 u_dot4 (
++    .a_i          (operand_a_i),
++    .b_i          (operand_b_i),
++    .a_unsigned_i (operator_i == ALU_DOT4U),
++    .result_o     (dot4_result)
++  );
++
++  cve2_satclamp u_satclamp (
++    .a_i      (operand_a_i),
++    .b_i      (operand_b_i),
++    .sum_i    (adder_result),
++    .op_i     (operator_i == ALU_RELU ? 2'd0 : operator_i == ALU_SAT8 ? 2'd1 : operator_i == ALU_USAT8 ? 2'd2 : 2'd3),
++    .result_o (sat_result)
++  );
++
++  ///////////////////////////
++  // rsqrt (custom) //
++  ///////////////////////////
++  logic [31:0] rsqrt_result;
++
++  cve2_rsqrt u_rsqrt (
++    .a_i      (operand_a_i),
++    .result_o (rsqrt_result)
++  );
++
+   ////////////////
+   // Result mux //
+   ////////////////
+@@ -1391,6 +1421,11 @@
+       ALU_CLMUL, ALU_CLMULR,
+       ALU_CLMULH: result_o = clmul_result;
+ 
++      ALU_RSQRT: result_o = rsqrt_result;
++
++      ALU_DOT4, ALU_DOT4U: result_o = dot4_result;
++      ALU_RELU, ALU_SAT8, ALU_USAT8, ALU_SADD: result_o = sat_result;
++
+       default: ;
+     endcase
+   end
+diff -ruN a/cve2/rtl/cve2_decoder.sv b/cve2/rtl/cve2_decoder.sv
+--- a/cve2/rtl/cve2_decoder.sv	2026-12-12 12:56:51.777761266 +0100
++++ b/cve2/rtl/cve2_decoder.sv	2026-12-12 12:56:51.779902367 +0100
+@@ -449,6 +449,25 @@
+         endcase
+       end
+ 
++      OPCODE_CUSTOM1: begin  // dot4 + satclamp: single-cycle, executes in the ALU
++        rf_ren_a_o   = 1'b1;
++        rf_ren_b_o   = ({instr[31:25], instr[14:12]} == {7'd0, 3'd0}) || ({instr[31:25], instr[14:12]} == {7'd0, 3'd1}) || ({instr[31:25], instr[14:12]} == {7'd0, 3'd5});
++        rf_we        = 1'b1;
++        illegal_insn = ~(({instr[31:25], instr[14:12]} == {7'd0, 3'd0}) ||
++                          ({instr[31:25], instr[14:12]} == {7'd0, 3'd1}) ||
++                          (({instr[31:25], instr[14:12]} == {7'd0, 3'd2}) && (instr[24:20] == 5'b0)) ||
++                          (({instr[31:25], instr[14:12]} == {7'd0, 3'd3}) && (instr[24:20] == 5'b0)) ||
++                          (({instr[31:25], instr[14:12]} == {7'd0, 3'd4}) && (instr[24:20] == 5'b0)) ||
++                          ({instr[31:25], instr[14:12]} == {7'd0, 3'd5}));
++      end
++
++      OPCODE_CUSTOM0: begin  // rsqrt: single-cycle, executes in the ALU
++        rf_ren_a_o   = 1'b1;
++        rf_ren_b_o   = 1'b0;
++        rf_we        = 1'b1;
++        illegal_insn = ~((({instr[31:25], instr[14:12]} == {7'd0, 3'd1}) && (instr[24:20] == 5'b0)));
++      end
++
+       OPCODE_OP: begin  // Register-Register ALU operation
+         rf_ren_a_o      = 1'b1;
+         rf_ren_b_o      = 1'b1;
+@@ -930,6 +949,29 @@
+           default: ;
+         endcase
+       end
++
++      OPCODE_CUSTOM1: begin  // dot4 + satclamp
++        alu_op_a_mux_sel_o = OP_A_REG_A;
++        alu_op_b_mux_sel_o = OP_B_REG_B;
++        unique case ({instr_alu[31:25], instr_alu[14:12]})
++          {7'd0, 3'd0}: alu_operator_o = ALU_DOT4;
++          {7'd0, 3'd1}: alu_operator_o = ALU_DOT4U;
++          {7'd0, 3'd2}: alu_operator_o = ALU_RELU;
++          {7'd0, 3'd3}: alu_operator_o = ALU_SAT8;
++          {7'd0, 3'd4}: alu_operator_o = ALU_USAT8;
++          {7'd0, 3'd5}: alu_operator_o = ALU_SADD;
++          default: ;
++        endcase
++      end
++
++      OPCODE_CUSTOM0: begin  // rsqrt
++        alu_op_a_mux_sel_o = OP_A_REG_A;
++        alu_op_b_mux_sel_o = OP_B_REG_B;
++        unique case ({instr_alu[31:25], instr_alu[14:12]})
++          {7'd0, 3'd1}: alu_operator_o = ALU_RSQRT;
++          default: ;
++        endcase
++      end
+ 
+       OPCODE_OP: begin  // Register-Register ALU operation
+         alu_op_a_mux_sel_o = OP_A_REG_A;
+diff -ruN a/cve2/rtl/cve2_pkg.sv b/cve2/rtl/cve2_pkg.sv
+--- a/cve2/rtl/cve2_pkg.sv	2026-12-12 12:56:51.777996298 +0100
++++ b/cve2/rtl/cve2_pkg.sv	2026-12-12 12:56:51.780005198 +0100
+@@ -61,7 +61,9 @@
+     OPCODE_BRANCH   = 7'h63,
+     OPCODE_JALR     = 7'h67,
+     OPCODE_JAL      = 7'h6f,
+-    OPCODE_SYSTEM   = 7'h73
++    OPCODE_SYSTEM   = 7'h73,
++    OPCODE_CUSTOM1  = 7'h2b,   // custom opcode: dot4 + satclamp
++    OPCODE_CUSTOM0  = 7'h0b   // custom opcode: rsqrt
+   } opcode_e;
+ 
+ 
+@@ -175,7 +177,18 @@
+     ALU_CRC32_H,
+     ALU_CRC32C_H,
+     ALU_CRC32_W,
+-    ALU_CRC32C_W
++    ALU_CRC32C_W,
++
++    // dot4 + satclamp (custom)
++    ALU_DOT4,
++    ALU_DOT4U,
++    ALU_RELU,
++    ALU_SAT8,
++    ALU_USAT8,
++    ALU_SADD,
++
++    // rsqrt (custom)
++    ALU_RSQRT
+   } alu_op_e;
+ 
+   typedef enum logic [1:0] {
+diff -ruN a/cve2/rtl/cve2_tracer.sv b/cve2/rtl/cve2_tracer.sv
+--- a/cve2/rtl/cve2_tracer.sv	2026-12-12 12:56:51.777900160 +0100
++++ b/cve2/rtl/cve2_tracer.sv	2026-12-12 12:56:51.779801144 +0100
+@@ -877,6 +877,13 @@
+         INSN_SRLI:       decode_i_shift_insn("srli");
+         INSN_SRAI:       decode_i_shift_insn("srai");
+         // OP
++        INSN_DOT4:         decode_r_insn("dot4");
++        INSN_DOT4U:        decode_r_insn("dot4u");
++        INSN_RELU:         decode_r1_insn("relu");
++        INSN_SAT8:         decode_r1_insn("sat8");
++        INSN_USAT8:        decode_r1_insn("usat8");
++        INSN_SADD:         decode_r_insn("sadd");
++        INSN_RSQRT:        decode_r1_insn("rsqrt");
+         INSN_ADD:        decode_r_insn("add");
+         INSN_SUB:        decode_r_insn("sub");
+         INSN_SLL:        decode_r_insn("sll");
+diff -ruN a/cve2/rtl/cve2_tracer_pkg.sv b/cve2/rtl/cve2_tracer_pkg.sv
+--- a/cve2/rtl/cve2_tracer_pkg.sv	2026-12-12 12:56:51.777975061 +0100
++++ b/cve2/rtl/cve2_tracer_pkg.sv	2026-12-12 12:56:51.779950602 +0100
+@@ -37,6 +37,13 @@
+   parameter logic [31:0] INSN_SRAI    = { 7'b0100000, 10'h?, 3'b101, 5'h?, {OPCODE_OP_IMM} };
+ 
+   // OP
++  parameter logic [31:0] INSN_DOT4 = { 7'd0, 5'h?, 5'h?, 3'd0, 5'h?, {OPCODE_CUSTOM1} };
++  parameter logic [31:0] INSN_DOT4U = { 7'd0, 5'h?, 5'h?, 3'd1, 5'h?, {OPCODE_CUSTOM1} };
++  parameter logic [31:0] INSN_RELU = { 7'd0, 5'h?, 5'h?, 3'd2, 5'h?, {OPCODE_CUSTOM1} };
++  parameter logic [31:0] INSN_SAT8 = { 7'd0, 5'h?, 5'h?, 3'd3, 5'h?, {OPCODE_CUSTOM1} };
++  parameter logic [31:0] INSN_USAT8 = { 7'd0, 5'h?, 5'h?, 3'd4, 5'h?, {OPCODE_CUSTOM1} };
++  parameter logic [31:0] INSN_SADD = { 7'd0, 5'h?, 5'h?, 3'd5, 5'h?, {OPCODE_CUSTOM1} };
++  parameter logic [31:0] INSN_RSQRT = { 7'd0, 5'h?, 5'h?, 3'd1, 5'h?, {OPCODE_CUSTOM0} };
+   parameter logic [31:0] INSN_ADD     = { 7'b0000000, 10'h?, 3'b000, 5'h?, {OPCODE_OP} };
+   parameter logic [31:0] INSN_SUB     = { 7'b0100000, 10'h?, 3'b000, 5'h?, {OPCODE_OP} };
+   parameter logic [31:0] INSN_SLL     = { 7'b0000000, 10'h?, 3'b001, 5'h?, {OPCODE_OP} };
