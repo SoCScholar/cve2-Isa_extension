@@ -1,4 +1,4 @@
-# cve2-isqrt: custom instruction-set extensions for quantised neural-network inference on the CVE2 RISC-V core
+# cve2 custom instruction-set extensions for quantised neural-network inference on the CVE2 RISC-V core
 
 Eight custom instructions in four groups for [CVE2](https://github.com/openhwfoundation/cve2) (OpenHW, RV32IMC, two-stage pipeline), implemented without a coprocessor interface (no CV-X-IF), without changing the register file (two read ports, one write port) and without changing the core configuration. Every unused custom encoding still raises an illegal-instruction exception.
 
